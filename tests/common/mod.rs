@@ -9,7 +9,7 @@ use virtio_pci::driver::net::Net;
 pub(crate) const HOST_FNS: usize = 3;
 pub(crate) const VPORTS: u16 = 1 + HOST_FNS as u16;
 pub(crate) const POSTED: usize = 4;
-/// The CPU port's tag ahead of each frame, as `dpu0_pkg` has it.
+/// The CPU port's tag ahead of each frame, as `dpu0_esw` has it.
 const TAG_LEN: usize = 4;
 
 /// The host's functions, and the eSwitch manager, whose queue pair is the

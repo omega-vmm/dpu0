@@ -1,155 +1,260 @@
 // The eSwitch. Vport 0 is the uplink, eth_*; vport 1 + f is the host's
-// function f, host_*. The CPU port, cpu_*, is the eSwitch manager's, its
-// frames each behind a tag (dpu0_pkg, TAG_LEN).
+// function f, host_*. The CPU port, cpu_*, is the eSwitch manager's, each
+// of its frames tagged with a vport on cpu_*_tag, in the tag's low 16 bits.
 //
-// A frame from the uplink or the host goes through dpu0_ingress, which
-// looks it up in the flow table (dpu0_table): a rule forwards it to a vport
-// or drops it, and a miss, as a BlueField's slow path, goes to the CPU port
-// as a packet-in, tagged with its vport. A packet-out from the CPU port
-// goes out the vport its tag names, or is dropped if there is none.
-//
-// Each destination, the uplink, the host and the CPU port, takes a frame at
-// a time from the sources that have one for it, in turn. A link reset in
-// the middle of a frame leaves its start to run into the next frame to the
-// same place.
+// Each frame from the uplink, the host or the CPU port goes into the packet
+// buffer, a slot each, through the source's dpu0_ingress, and then is
+// classified, one at a time. One from the uplink or the host is looked up
+// in the flow table (dpu0_table): a rule forwards it to a vport or drops
+// it, and a miss, as a BlueField's slow path, goes to the CPU port as a
+// packet-in tagged with its vport. A packet-out from the CPU port goes to
+// the vport its tag names, or is dropped if there is none. Each vport and
+// the CPU port has a queue, and a frame for a full one is dropped; each
+// destination's dpu0_egress takes its frames out, the host's functions in
+// turn, each as it has room. A link reset in the middle of a frame leaves
+// its start to run into the next frame to the same place.
 module dpu0_esw
   import dpu0_pkg::*;
 #(
     parameter int VPORTS
 ) (
-    input  logic        clk,
-    input  logic        rst_n,
-    input  logic        ecpf_rst_n,
+    input  logic                   clk,
+    input  logic                   rst_n,
+    input  logic                   ecpf_rst_n,
 
-    input  logic        eth_rx_valid,
-    input  logic        eth_rx_last,
-    input  logic [2:0]  eth_rx_bytes,
-    input  logic [31:0] eth_rx_data,
-    output logic        eth_rx_ready,
-    output logic        eth_tx_valid,
-    output logic        eth_tx_last,
-    output logic [2:0]  eth_tx_bytes,
-    output logic [31:0] eth_tx_data,
+    input  logic                   eth_rx_valid,
+    input  logic                   eth_rx_last,
+    input  logic [6:0]             eth_rx_bytes,
+    input  logic [511:0]           eth_rx_data,
+    output logic                   eth_rx_ready,
+    output logic                   eth_tx_valid,
+    output logic                   eth_tx_last,
+    output logic [6:0]             eth_tx_bytes,
+    output logic [511:0]           eth_tx_data,
 
-    output logic        host_rx_valid,
-    output logic        host_rx_last,
-    output logic [2:0]  host_rx_bytes,
-    output logic [31:0] host_rx_data,
-    output logic [2:0]  host_rx_fn,
-    input  logic        host_tx_valid,
-    input  logic        host_tx_last,
-    input  logic [2:0]  host_tx_bytes,
-    input  logic [31:0] host_tx_data,
-    input  logic [2:0]  host_tx_fn,
-    output logic        host_tx_ready,
+    output logic                   host_rx_valid,
+    output logic                   host_rx_last,
+    output logic [6:0]             host_rx_bytes,
+    output logic [511:0]           host_rx_data,
+    output logic [2:0]             host_rx_fn,
+    input  logic [VPORTS-2:0]      host_rx_room,
+    input  logic                   host_tx_valid,
+    input  logic                   host_tx_last,
+    input  logic [6:0]             host_tx_bytes,
+    input  logic [511:0]           host_tx_data,
+    input  logic [2:0]             host_tx_fn,
+    output logic                   host_tx_ready,
 
-    output logic        cpu_rx_valid,
-    output logic        cpu_rx_last,
-    output logic [2:0]  cpu_rx_bytes,
-    output logic [31:0] cpu_rx_data,
-    input  logic        cpu_tx_valid,
-    input  logic        cpu_tx_last,
-    input  logic [2:0]  cpu_tx_bytes,
-    input  logic [31:0] cpu_tx_data,
-    output logic        cpu_tx_ready,
+    output logic                   cpu_rx_valid,
+    output logic                   cpu_rx_last,
+    output logic [6:0]             cpu_rx_bytes,
+    output logic [511:0]           cpu_rx_data,
+    output logic [31:0]            cpu_rx_tag,
+    input  logic                   cpu_rx_room,
+    input  logic                   cpu_tx_valid,
+    input  logic                   cpu_tx_last,
+    input  logic [6:0]             cpu_tx_bytes,
+    input  logic [511:0]           cpu_tx_data,
+    input  logic [31:0]            cpu_tx_tag,
+    output logic                   cpu_tx_ready,
 
     // The flow table's registers, the eSwitch manager's, and their reset.
-    input  logic        table_rst,
-    input  logic        table_req,
-    input  logic        table_req_is_wr,
-    input  logic [6:0]  table_addr,
-    input  logic [31:0] table_wr_data,
-    input  logic [31:0] table_wr_biten,
-    output logic        table_rd_ack,
-    output logic [31:0] table_rd_data,
-    output logic        table_wr_ack,
+    input  logic                   table_rst,
+    input  logic                   table_req,
+    input  logic                   table_req_is_wr,
+    input  logic [6:0]             table_addr,
+    input  logic [31:0]            table_wr_data,
+    input  logic [31:0]            table_wr_biten,
+    output logic                   table_rd_ack,
+    output logic [31:0]            table_rd_data,
+    output logic                   table_wr_ack,
 
-    output logic        busy
+    output logic                   busy
 );
 
-  // Sources: the uplink's and the host's frames through their ingress, and
-  // packet-outs. Destinations: the uplink, the host, the CPU port.
-  localparam int S_UPLINK = 0, S_HOST = 1, S_CPU = 2, NS = 3;
-  localparam int D_UPLINK = 0, D_HOST = 1, D_CPU = 2, ND = 3;
+  // Sources, and destinations, each a dpu0_ingress or a dpu0_egress.
+  localparam int UPLINK = 0, HOST = 1, CPU = 2, N = 3;
+  localparam int HOST_NF = VPORTS - 1;
+  // The queues: vport v's is v, the CPU port's VPORTS.
+  localparam int NQUEUES = VPORTS + 1;
+  localparam int Q_CPU   = VPORTS;
+  localparam int QP_W    = $clog2(QDEPTH);
 
-  logic [NS-1:0]       s_valid, s_last, s_ready;
-  logic [NS-1:0][2:0]  s_bytes, s_vport;
-  logic [NS-1:0][31:0] s_data;
-  logic [NS-1:0][1:0]  s_dest;
-  logic [NS-1:0]       s_cpu;
+  logic                 we, re;
+  logic [BUF_W-1:0]     waddr, raddr;
+  logic [511:0]         wdata, rdata;
 
-  // The ingresses, the uplink's first, and the lookups they take in turn.
-  logic [1:0]                 lookup, granted, ing_busy, count;
-  logic [1:0][KEY_W-1:0]      key;
-  logic [1:0][IDX_W-1:0]      count_index;
-  logic [1:0][15:0]           count_bytes;
-  logic                       hit, turn_q;
-  logic [IDX_W-1:0]           hit_index;
-  action_t                    hit_action;
+  sdpram #(
+      .WORDS(SLOTS * SLOT_BEATS),
+      .W    (512)
+  ) u_buf (
+      .clk,
+      .we,
+      .waddr,
+      .wdata,
+      .re,
+      .raddr,
+      .rdata
+  );
 
-  assign granted[0] = lookup[0] && (!lookup[1] || !turn_q);
-  assign granted[1] = lookup[1] && !granted[0];
+  // The ingresses.
+  logic [N-1:0]              in_valid, in_last, in_ready, in_drop, abort;
+  logic [N-1:0][6:0]         in_bytes;
+  logic [N-1:0][511:0]       in_data, head;
+  logic [N-1:0][2:0]         in_vport;
+  logic [N-1:0]              alloc, alloc_granted, wr, wr_granted, frame, frame_drop;
+  logic [N-1:0]              classified, in_busy;
+  logic [N-1:0][BUF_W-1:0]   wr_addr;
+  desc_t                     frame_desc[N];
+  logic [SLOT_W-1:0]         alloc_slot;
 
-  always_ff @(posedge clk) begin
-    if (!ecpf_rst_n) turn_q <= 1'b0;
-    else if (granted != '0) turn_q <= granted[0];
+  assign in_valid[UPLINK] = eth_rx_valid;
+  assign in_last[UPLINK]  = eth_rx_last;
+  assign in_bytes[UPLINK] = eth_rx_bytes;
+  assign in_data[UPLINK]  = eth_rx_data;
+  assign in_vport[UPLINK] = 3'd0;
+  assign in_drop[UPLINK]  = 1'b0;
+  assign abort[UPLINK]    = 1'b0;
+  assign eth_rx_ready     = in_ready[UPLINK];
+
+  assign in_valid[HOST] = host_tx_valid;
+  assign in_last[HOST]  = host_tx_last;
+  assign in_bytes[HOST] = host_tx_bytes;
+  assign in_data[HOST]  = host_tx_data;
+  assign in_vport[HOST] = host_tx_fn + 3'd1;
+  assign in_drop[HOST]  = 1'b0;
+  assign abort[HOST]    = !rst_n;
+  assign host_tx_ready  = in_ready[HOST];
+
+  assign in_valid[CPU] = cpu_tx_valid;
+  assign in_last[CPU]  = cpu_tx_last;
+  assign in_bytes[CPU] = cpu_tx_bytes;
+  assign in_data[CPU]  = cpu_tx_data;
+  assign in_vport[CPU] = cpu_tx_tag[2:0];
+  assign in_drop[CPU]  = cpu_tx_tag >= 32'(VPORTS);
+  assign abort[CPU]    = 1'b0;
+  assign cpu_tx_ready  = in_ready[CPU];
+
+  for (genvar s = 0; s < N; s++) begin : g_in
+    dpu0_ingress u_in (
+        .clk,
+        .rst_n        (ecpf_rst_n),
+        .abort        (abort[s]),
+        .in_valid     (in_valid[s]),
+        .in_last      (in_last[s]),
+        .in_bytes     (in_bytes[s]),
+        .in_data      (in_data[s]),
+        .in_vport     (in_vport[s]),
+        .in_drop      (in_drop[s]),
+        .in_ready     (in_ready[s]),
+        .alloc        (alloc[s]),
+        .alloc_granted(alloc_granted[s]),
+        .alloc_slot,
+        .wr           (wr[s]),
+        .wr_granted   (wr_granted[s]),
+        .wr_addr      (wr_addr[s]),
+        .frame        (frame[s]),
+        .frame_desc   (frame_desc[s]),
+        .frame_head   (head[s]),
+        .frame_drop   (frame_drop[s]),
+        .classified   (classified[s]),
+        .busy         (in_busy[s])
+    );
   end
 
-  dpu0_ingress u_uplink (
+  // The free slots, the lowest of them granted to an ingress at a time.
+  logic [SLOTS-1:0] free_q;
+
+  always_comb begin
+    alloc_slot = '0;
+    for (int i = SLOTS - 1; i >= 0; i--) if (free_q[i]) alloc_slot = SLOT_W'(i);
+  end
+
+  dpu0_arb #(
+      .N(N)
+  ) u_alloc (
       .clk,
-      .rst_n      (ecpf_rst_n),
-      .in_valid   (eth_rx_valid),
-      .in_last    (eth_rx_last),
-      .in_bytes   (eth_rx_bytes),
-      .in_data    (eth_rx_data),
-      .in_vport   (3'd0),
-      .in_ready   (eth_rx_ready),
-      .lookup     (lookup[0]),
-      .key        (key[0]),
-      .granted    (granted[0]),
-      .hit,
-      .hit_index,
-      .hit_action,
-      .out_valid  (s_valid[S_UPLINK]),
-      .out_last   (s_last[S_UPLINK]),
-      .out_bytes  (s_bytes[S_UPLINK]),
-      .out_data   (s_data[S_UPLINK]),
-      .out_cpu    (s_cpu[S_UPLINK]),
-      .out_vport  (s_vport[S_UPLINK]),
-      .out_ready  (s_ready[S_UPLINK]),
-      .count      (count[0]),
-      .count_index(count_index[0]),
-      .count_bytes(count_bytes[0]),
-      .busy       (ing_busy[0])
+      .rst_n(ecpf_rst_n),
+      .req  (alloc & {N{free_q != '0}}),
+      .grant(alloc_granted)
   );
 
-  dpu0_ingress u_host (
+  dpu0_arb #(
+      .N(N)
+  ) u_wr (
       .clk,
-      .rst_n,
-      .in_valid   (host_tx_valid),
-      .in_last    (host_tx_last),
-      .in_bytes   (host_tx_bytes),
-      .in_data    (host_tx_data),
-      .in_vport   (host_tx_fn + 3'd1),
-      .in_ready   (host_tx_ready),
-      .lookup     (lookup[1]),
-      .key        (key[1]),
-      .granted    (granted[1]),
-      .hit,
-      .hit_index,
-      .hit_action,
-      .out_valid  (s_valid[S_HOST]),
-      .out_last   (s_last[S_HOST]),
-      .out_bytes  (s_bytes[S_HOST]),
-      .out_data   (s_data[S_HOST]),
-      .out_cpu    (s_cpu[S_HOST]),
-      .out_vport  (s_vport[S_HOST]),
-      .out_ready  (s_ready[S_HOST]),
-      .count      (count[1]),
-      .count_index(count_index[1]),
-      .count_bytes(count_bytes[1]),
-      .busy       (ing_busy[1])
+      .rst_n(ecpf_rst_n),
+      .req  (wr),
+      .grant(wr_granted)
   );
+
+  always_comb begin
+    we    = wr_granted != '0;
+    waddr = '0;
+    wdata = '0;
+    for (int s = 0; s < N; s++) begin
+      if (wr_granted[s]) begin
+        waddr = wr_addr[s];
+        wdata = in_data[s];
+      end
+    end
+  end
+
+  // The frame classified, c's, and its key (dpu0_pkg).
+  dpu0_arb #(
+      .N(N)
+  ) u_class (
+      .clk,
+      .rst_n(ecpf_rst_n),
+      .req  (frame),
+      .grant(classified)
+  );
+
+  int               c;
+  desc_t            cd;
+  logic [511:0]     h;
+  logic [KEY_W-1:0] key;
+
+  always_comb begin
+    c = 0;
+    for (int s = 0; s < N; s++) if (classified[s]) c = s;
+    cd = frame_desc[c];
+    h  = head[c];
+  end
+
+  function automatic logic [7:0] b(int i);
+    return h[8*i+:8];
+  endfunction
+
+  logic ipv4, first, frag, l4;
+  logic [7:0] k[32];
+
+  assign ipv4  = cd.len >= LEN_W'(34) && b(12) == 8'h08 && b(13) == 8'h00 && b(14)[7:4] == 4'd4;
+  // Fragment offset zero; with More Fragments, a fragment.
+  assign first = b(20)[4:0] == '0 && b(21) == '0;
+  assign frag  = ipv4 && (b(20)[5] || !first);
+  assign l4    = ipv4 && cd.len >= LEN_W'(38) && b(14)[3:0] == 4'd5 && first &&
+                 (b(23) == 8'd6 || b(23) == 8'd17);
+
+  always_comb begin
+    for (int i = 0; i < 32; i++) k[i] = '0;
+    k[0] = 8'(cd.vport);
+    k[1] = (ipv4 ? KEY_IPV4 : 8'h00) | (l4 ? KEY_L4 : 8'h00) | (frag ? KEY_FRAG : 8'h00) |
+           (frag && first ? KEY_FIRST_FRAG : 8'h00);
+    for (int i = 0; i < 14; i++) k[2+i] = b(i);
+    if (ipv4) begin
+      k[16] = b(23);
+      for (int i = 0; i < 8; i++) k[20+i] = b(26 + i);
+    end
+    if (l4) for (int i = 0; i < 4; i++) k[28+i] = b(34 + i);
+    for (int i = 0; i < 32; i++) key[8*i+:8] = k[i];
+  end
+
+  logic             hit, looked_up;
+  logic [IDX_W-1:0] hit_index;
+  action_t          hit_action;
+
+  assign looked_up = classified != '0 && c != CPU;
 
   dpu0_table #(
       .VPORTS(VPORTS)
@@ -164,129 +269,186 @@ module dpu0_esw
       .rd_ack     (table_rd_ack),
       .rd_data    (table_rd_data),
       .wr_ack     (table_wr_ack),
-      .key        (granted[0] ? key[0] : key[1]),
+      .key,
       .hit,
       .hit_index,
       .hit_action,
-      .count,
-      .count_index,
-      .count_bytes
+      .count      (looked_up && hit),
+      .count_index(hit_index),
+      .count_bytes(16'(cd.len))
   );
 
-  // A packet-out's tag is taken first, then its frame goes on as a source's.
-  logic       out_tagged_q, out_drop_q;
-  logic [2:0] out_vport_q;
+  // Where the frame goes: a queue, or dropped and its slot freed.
+  int   to;
+  logic drop, enq, class_free;
 
-  assign s_valid[S_CPU] = cpu_tx_valid && out_tagged_q && !out_drop_q;
-  assign s_last[S_CPU]  = cpu_tx_last;
-  assign s_bytes[S_CPU] = cpu_tx_bytes;
-  assign s_data[S_CPU]  = cpu_tx_data;
-  assign s_vport[S_CPU] = out_vport_q;
-  assign s_cpu[S_CPU]   = 1'b0;
-  assign cpu_tx_ready   = !out_tagged_q || out_drop_q || s_ready[S_CPU];
+  logic [QP_W:0]     count_q[NQUEUES];
+  logic [QP_W-1:0]   head_q[NQUEUES], tail_q[NQUEUES];
+  desc_t             q_q[NQUEUES][QDEPTH];
+
+  always_comb begin
+    if (c == CPU) begin
+      to   = int'(cd.vport);
+      drop = frame_drop[c];
+    end else if (hit) begin
+      to   = int'(hit_action.vport);
+      drop = hit_action.drop;
+    end else begin
+      to   = Q_CPU;
+      drop = 1'b0;
+    end
+  end
+
+  assign enq        = classified != '0 && !drop && count_q[to] != (QP_W + 1)'(QDEPTH);
+  assign class_free = classified != '0 && !enq;
+
+  // The egresses, the uplink's, the host's and the CPU port's, and the
+  // queues each takes from: the uplink's, the host's functions', the CPU
+  // port's.
+  logic [NQUEUES-1:0] q_valid, pop;
+  desc_t              q_desc[NQUEUES];
+
+  for (genvar q = 0; q < NQUEUES; q++) begin : g_q
+    assign q_valid[q] = count_q[q] != '0;
+    assign q_desc[q]  = q_q[q][head_q[q]];
+  end
+
+  desc_t uplink_desc[1], host_desc[HOST_NF], cpu_desc[1];
+
+  assign uplink_desc[0] = q_desc[0];
+  assign cpu_desc[0]    = q_desc[Q_CPU];
+  for (genvar f = 0; f < HOST_NF; f++) begin : g_host_q
+    assign host_desc[f] = q_desc[1+f];
+  end
+
+  logic [N-1:0]             rd, rd_granted, free, e_busy;
+  logic [N-1:0][BUF_W-1:0]  rd_addr;
+  logic [N-1:0][SLOT_W-1:0] free_slot;
+  logic [2:0]               uplink_vport, host_vport;
+  logic [1:0]               host_q;
+  logic [0:0]               uplink_q, cpu_q;
+  logic [2:0]               cpu_vport;
+
+  dpu0_egress #(
+      .NQ(1)
+  ) u_uplink (
+      .clk,
+      .rst_n     (ecpf_rst_n),
+      .q_valid   (q_valid[0]),
+      .q_desc    (uplink_desc),
+      .room      (1'b1),
+      .pop       (pop[0]),
+      .rd        (rd[UPLINK]),
+      .rd_granted(rd_granted[UPLINK]),
+      .rd_addr   (rd_addr[UPLINK]),
+      .rd_data   (rdata),
+      .free      (free[UPLINK]),
+      .free_slot (free_slot[UPLINK]),
+      .out_valid (eth_tx_valid),
+      .out_last  (eth_tx_last),
+      .out_bytes (eth_tx_bytes),
+      .out_data  (eth_tx_data),
+      .out_q     (uplink_q),
+      .out_vport (uplink_vport),
+      .busy      (e_busy[UPLINK])
+  );
+
+  dpu0_egress #(
+      .NQ(HOST_NF)
+  ) u_host (
+      .clk,
+      .rst_n     (ecpf_rst_n),
+      .q_valid   (q_valid[HOST_NF:1]),
+      .q_desc    (host_desc),
+      .room      (host_rx_room),
+      .pop       (pop[HOST_NF:1]),
+      .rd        (rd[HOST]),
+      .rd_granted(rd_granted[HOST]),
+      .rd_addr   (rd_addr[HOST]),
+      .rd_data   (rdata),
+      .free      (free[HOST]),
+      .free_slot (free_slot[HOST]),
+      .out_valid (host_rx_valid),
+      .out_last  (host_rx_last),
+      .out_bytes (host_rx_bytes),
+      .out_data  (host_rx_data),
+      .out_q     (host_q),
+      .out_vport (host_vport),
+      .busy      (e_busy[HOST])
+  );
+
+  dpu0_egress #(
+      .NQ(1)
+  ) u_cpu (
+      .clk,
+      .rst_n     (ecpf_rst_n),
+      .q_valid   (q_valid[Q_CPU]),
+      .q_desc    (cpu_desc),
+      .room      (cpu_rx_room),
+      .pop       (pop[Q_CPU]),
+      .rd        (rd[CPU]),
+      .rd_granted(rd_granted[CPU]),
+      .rd_addr   (rd_addr[CPU]),
+      .rd_data   (rdata),
+      .free      (free[CPU]),
+      .free_slot (free_slot[CPU]),
+      .out_valid (cpu_rx_valid),
+      .out_last  (cpu_rx_last),
+      .out_bytes (cpu_rx_bytes),
+      .out_data  (cpu_rx_data),
+      .out_q     (cpu_q),
+      .out_vport (cpu_vport),
+      .busy      (e_busy[CPU])
+  );
+
+  assign host_rx_fn = 3'(host_q);
+  assign cpu_rx_tag = 32'(cpu_vport);
+
+  dpu0_arb #(
+      .N(N)
+  ) u_rd (
+      .clk,
+      .rst_n(ecpf_rst_n),
+      .req  (rd),
+      .grant(rd_granted)
+  );
+
+  always_comb begin
+    re    = rd_granted != '0;
+    raddr = '0;
+    for (int e = 0; e < N; e++) if (rd_granted[e]) raddr = rd_addr[e];
+  end
 
   always_ff @(posedge clk) begin
     if (!ecpf_rst_n) begin
-      out_tagged_q <= 1'b0;
-    end else if (cpu_tx_valid && cpu_tx_ready) begin
-      out_tagged_q <= !cpu_tx_last;
-      if (!out_tagged_q) begin
-        out_vport_q <= cpu_tx_data[2:0];
-        out_drop_q  <= cpu_tx_data[15:0] >= 16'(VPORTS);
+      free_q <= '1;
+      for (int q = 0; q < NQUEUES; q++) begin
+        count_q[q] <= '0;
+        head_q[q]  <= '0;
+        tail_q[q]  <= '0;
       end
-    end
-  end
+    end else begin
+      for (int s = 0; s < N; s++) if (alloc_granted[s]) free_q[alloc_slot] <= 1'b0;
+      for (int e = 0; e < N; e++) if (free[e]) free_q[free_slot[e]] <= 1'b1;
+      if (class_free) free_q[cd.slot] <= 1'b1;
 
-  // Where each source's frame goes: on a miss to the CPU port, else to its
-  // vport.
-  for (genvar s = 0; s < NS; s++) begin : g_dest
-    assign s_dest[s] = s_cpu[s] ? 2'(D_CPU) : s_vport[s] == 3'd0 ? 2'(D_UPLINK) : 2'(D_HOST);
-  end
-
-  // Each destination's source: owner_q's until its last beat, then the
-  // next in turn after last_q that has a frame for it, NS for none.
-  localparam logic [1:0] NONE = 2'(NS);
-
-  logic [ND-1:0][1:0] owner_q, last_q, owner;
-  logic [NS-1:0]      s_rst;
-
-  assign s_rst[S_UPLINK] = !ecpf_rst_n;
-  assign s_rst[S_HOST]   = !rst_n;
-  assign s_rst[S_CPU]    = !ecpf_rst_n;
-
-  // The source i after `last`.
-  function automatic logic [1:0] after(logic [1:0] last, int i);
-    return 2'((int'(last) + i) % NS);
-  endfunction
-
-  always_comb begin
-    for (int d = 0; d < ND; d++) begin
-      owner[d] = owner_q[d];
-      if (owner_q[d] == NONE) begin
-        for (int i = NS; i >= 1; i--) begin
-          if (s_valid[after(last_q[d], i)] && s_dest[after(last_q[d], i)] == 2'(d)) begin
-            owner[d] = after(last_q[d], i);
-          end
+      for (int q = 0; q < NQUEUES; q++) begin
+        logic in, out;
+        in  = enq && to == q;
+        out = pop[q];
+        if (in) begin
+          q_q[q][tail_q[q]] <= cd;
+          tail_q[q]         <= tail_q[q] + 1'b1;
         end
+        if (out) head_q[q] <= head_q[q] + 1'b1;
+        count_q[q] <= count_q[q] + (QP_W + 1)'(in) - (QP_W + 1)'(out);
       end
     end
   end
 
-  // A packet-in's tag goes first, as its source waits.
-  logic          in_tagged_q;
-  logic [ND-1:0] d_ready;
-
-  assign d_ready = {in_tagged_q, 2'b11};
-
-  for (genvar s = 0; s < NS; s++) begin : g_ready
-    assign s_ready[s] = owner[s_dest[s]] == 2'(s) && d_ready[s_dest[s]];
-  end
-
-  logic [ND-1:0]       d_valid, d_last;
-  logic [ND-1:0][2:0]  d_bytes, d_vport;
-  logic [ND-1:0][31:0] d_data;
-
-  for (genvar d = 0; d < ND; d++) begin : g_out
-    logic [1:0] o;
-    assign o          = owner[d] == NONE ? 2'd0 : owner[d];
-    assign d_valid[d] = owner[d] != NONE && s_valid[o];
-    assign d_last[d]  = s_last[o];
-    assign d_bytes[d] = s_bytes[o];
-    assign d_data[d]  = s_data[o];
-    assign d_vport[d] = s_vport[o];
-  end
-
-  always_ff @(posedge clk) begin
-    for (int d = 0; d < ND; d++) begin
-      if (!ecpf_rst_n || (owner_q[d] != NONE && s_rst[owner_q[d]])) begin
-        owner_q[d] <= NONE;
-        last_q[d]  <= 2'(NS - 1);
-        if (d == D_CPU) in_tagged_q <= 1'b0;
-      end else if (d_valid[d]) begin
-        owner_q[d] <= d_ready[d] && d_last[d] ? NONE : owner[d];
-        if (d_ready[d] && d_last[d]) last_q[d] <= owner[d];
-        if (d == D_CPU) in_tagged_q <= !(in_tagged_q && d_last[d]);
-      end
-    end
-  end
-
-  assign eth_tx_valid  = d_valid[D_UPLINK];
-  assign eth_tx_last   = d_last[D_UPLINK];
-  assign eth_tx_bytes  = d_bytes[D_UPLINK];
-  assign eth_tx_data   = d_data[D_UPLINK];
-  assign host_rx_valid = d_valid[D_HOST];
-  assign host_rx_last  = d_last[D_HOST];
-  assign host_rx_bytes = d_bytes[D_HOST];
-  assign host_rx_data  = d_data[D_HOST];
-  assign host_rx_fn    = d_vport[D_HOST] - 3'd1;
-  assign cpu_rx_valid  = d_valid[D_CPU];
-  assign cpu_rx_last   = in_tagged_q && d_last[D_CPU];
-  assign cpu_rx_bytes  = in_tagged_q ? d_bytes[D_CPU] : 3'(TAG_LEN);
-  assign cpu_rx_data   = in_tagged_q ? d_data[D_CPU] : 32'(d_vport[D_CPU]);
-
-  assign busy = ing_busy != '0 || owner_q != {ND{NONE}};
+  assign busy = in_busy != '0 || e_busy != '0;
 
   logic unused;
-  assign unused = ^d_vport[D_UPLINK];
+  assign unused = ^{uplink_q, uplink_vport, host_vport, cpu_q};
 
 endmodule

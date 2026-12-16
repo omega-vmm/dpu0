@@ -1,4 +1,4 @@
-ip = ["spram", "virtio_pci"]
+ip = ["sdpram", "spram", "virtio_pci"]
 ethernet = true
 e2e = "dpu host"
 

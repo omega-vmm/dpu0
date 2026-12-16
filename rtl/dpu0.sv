@@ -67,12 +67,15 @@ module dpu0 #(
     .cfg_ext_read_data_valid(p``cfg_ext_read_data_valid)
 
   // The frames of the host's functions, host_*, and of the CPU port, cpu_*.
-  logic        host_rx_valid, host_rx_last, host_tx_valid, host_tx_last, host_tx_ready;
-  logic        cpu_rx_valid, cpu_rx_last, cpu_tx_valid, cpu_tx_last, cpu_tx_ready;
-  logic [2:0]  host_rx_bytes, host_rx_fn, host_tx_bytes, host_tx_fn;
-  logic [2:0]  cpu_rx_bytes, cpu_tx_bytes;
-  logic [31:0] host_rx_data, host_tx_data, cpu_rx_data, cpu_tx_data;
-  logic        host_busy, cpu_busy;
+  logic               host_rx_valid, host_rx_last, host_tx_valid, host_tx_last, host_tx_ready;
+  logic               cpu_rx_valid, cpu_rx_last, cpu_tx_valid, cpu_tx_last, cpu_tx_ready;
+  logic               cpu_rx_room;
+  logic [HOST_NF-1:0] host_rx_room;
+  logic [2:0]         host_rx_fn, host_tx_fn;
+  logic [6:0]         host_rx_bytes, host_tx_bytes, cpu_rx_bytes, cpu_tx_bytes;
+  logic [511:0]       host_rx_data, host_tx_data, cpu_rx_data, cpu_tx_data;
+  logic [31:0]        cpu_rx_tag, cpu_tx_tag;
+  logic               host_busy, cpu_busy;
 
   // The flow table's registers, on the eSwitch manager.
   logic        table_rst, table_req, table_req_is_wr, table_rd_ack, table_wr_ack;
@@ -94,9 +97,13 @@ module dpu0 #(
       .clk,
       `DPU0_LINK(),
       .eth_rx_valid(host_rx_valid), .eth_rx_last(host_rx_last), .eth_rx_bytes(host_rx_bytes),
-      .eth_rx_data (host_rx_data),  .eth_rx_pair(host_rx_fn),
+      .eth_rx_data (host_rx_data),  .eth_rx_pair(host_rx_fn),  .eth_rx_tag  ('0),
+      .eth_rx_room (host_rx_room),
       .eth_tx_valid(host_tx_valid), .eth_tx_last(host_tx_last), .eth_tx_bytes(host_tx_bytes),
       .eth_tx_data (host_tx_data),  .eth_tx_pair(host_tx_fn),  .eth_tx_ready(host_tx_ready),
+      /* verilator lint_off PINCONNECTEMPTY */
+      .eth_tx_tag  (),
+      /* verilator lint_on PINCONNECTEMPTY */
       /* verilator lint_off PINCONNECTEMPTY */
       .table_rst      (),
       .table_req      (),
@@ -126,13 +133,13 @@ module dpu0 #(
       .clk,
       `DPU0_LINK(ecpf_),
       .eth_rx_valid(cpu_rx_valid), .eth_rx_last(cpu_rx_last), .eth_rx_bytes(cpu_rx_bytes),
-      .eth_rx_data (cpu_rx_data),  .eth_rx_pair(3'd0),
+      .eth_rx_data (cpu_rx_data),  .eth_rx_pair(3'd0),         .eth_rx_tag  (cpu_rx_tag),
+      .eth_rx_room (cpu_rx_room),
       .eth_tx_valid(cpu_tx_valid), .eth_tx_last(cpu_tx_last), .eth_tx_bytes(cpu_tx_bytes),
-      .eth_tx_data (cpu_tx_data),
+      .eth_tx_data (cpu_tx_data),  .eth_tx_tag (cpu_tx_tag),   .eth_tx_ready(cpu_tx_ready),
       /* verilator lint_off PINCONNECTEMPTY */
       .eth_tx_pair (),
       /* verilator lint_on PINCONNECTEMPTY */
-      .eth_tx_ready(cpu_tx_ready),
       .table_rst,
       .table_req,
       .table_req_is_wr,

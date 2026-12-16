@@ -4,8 +4,8 @@
 // A link's NF functions, the PF and its VFs, on the virtio PCI transport
 // (virtio_pci): each its own register block, the host's (dpu0_regs) or the
 // eSwitch manager's (dpu0_ecpf_regs), and a virtio-net queue pair, whose
-// frames are on eth_* with its function on eth_*_pair; the eSwitch
-// manager's carry the CPU port's tag.
+// frames are on eth_* with its function on eth_*_pair and its room on
+// eth_rx_room; the eSwitch manager's carry the CPU port's tag, eth_*_tag.
 module dpu0_fns #(
     parameter bit          ECPF,
     parameter int          NF,
@@ -26,17 +26,20 @@ module dpu0_fns #(
     `PCIE_MSIX,
     `PCIE_CFG_EXT,
 
-    input  logic        eth_rx_valid,
-    input  logic        eth_rx_last,
-    input  logic [2:0]  eth_rx_bytes,
-    input  logic [31:0] eth_rx_data,
-    input  logic [2:0]  eth_rx_pair,
-    output logic        eth_tx_valid,
-    output logic        eth_tx_last,
-    output logic [2:0]  eth_tx_bytes,
-    output logic [31:0] eth_tx_data,
-    output logic [2:0]  eth_tx_pair,
-    input  logic        eth_tx_ready,
+    input  logic         eth_rx_valid,
+    input  logic         eth_rx_last,
+    input  logic [6:0]   eth_rx_bytes,
+    input  logic [511:0] eth_rx_data,
+    input  logic [2:0]   eth_rx_pair,
+    input  logic [31:0]  eth_rx_tag,
+    output logic [NF-1:0] eth_rx_room,
+    output logic         eth_tx_valid,
+    output logic         eth_tx_last,
+    output logic [6:0]   eth_tx_bytes,
+    output logic [511:0] eth_tx_data,
+    output logic [2:0]   eth_tx_pair,
+    output logic [31:0]  eth_tx_tag,
+    input  logic         eth_tx_ready,
 
     // The eSwitch manager's flow table registers (ecpf.rdl, TABLE), its
     // function's, and their reset with it.
@@ -120,9 +123,9 @@ module dpu0_fns #(
   logic eth_rx_ready;
 
   virtio_net #(
-      .NP     (NF),
-      .TAG_LEN(ECPF ? TAG_LEN : 0),
-      .DATA_W (DATA_W)
+      .NP    (NF),
+      .TAG   (ECPF),
+      .DATA_W(DATA_W)
   ) u_net (
       .*,
       .busy(net_busy)

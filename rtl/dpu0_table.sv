@@ -30,10 +30,10 @@ module dpu0_table
     output logic [IDX_W-1:0]      hit_index,
     output action_t               hit_action,
 
-    // Frames that took a rule: count_index's, count_bytes long.
-    input  logic [1:0]            count,
-    input  logic [1:0][IDX_W-1:0] count_index,
-    input  logic [1:0][15:0]      count_bytes
+    // A frame that took a rule: count_index's, count_bytes long.
+    input  logic                  count,
+    input  logic [IDX_W-1:0]      count_index,
+    input  logic [15:0]           count_bytes
 );
 
   localparam logic [6:0] INFO = 7'h00, INDEX = 7'h04, ACTION = 7'h08, COMMIT = 7'h0c;
@@ -118,19 +118,9 @@ module dpu0_table
         else if (addr >= KEY) skey_q[32*sw+:32] <= merge(skey_q[32*sw+:32]);
       end
 
-      for (int e = 0; e < ENTRIES; e++) begin
-        logic [1:0]  n;
-        logic [16:0] b;
-        n = '0;
-        b = '0;
-        for (int i = 0; i < 2; i++) begin
-          if (count[i] && count_index[i] == IDX_W'(e)) begin
-            n += 2'd1;
-            b += 17'(count_bytes[i]);
-          end
-        end
-        packets_q[e] <= packets_q[e] + 64'(n);
-        bytes_q[e]   <= bytes_q[e] + 64'(b);
+      if (count) begin
+        packets_q[count_index] <= packets_q[count_index] + 64'd1;
+        bytes_q[count_index]   <= bytes_q[count_index] + 64'(count_bytes);
       end
 
       if (commit) begin

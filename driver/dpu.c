@@ -6,7 +6,7 @@
  * controller 1: c1pf0 and c1pf0vfN, as a BlueField's.
  *
  * The representors share the manager's queue pair, the eSwitch's CPU port,
- * each frame on it behind a tag naming a vport (dpu0_pkg): a frame received
+ * each frame on it behind a tag naming a vport (dpu0_esw): a frame received
  * is a packet-in from that vport, up its representor, and a frame sent a
  * packet-out to it.
  *

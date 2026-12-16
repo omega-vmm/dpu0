@@ -4,7 +4,7 @@ package dpu0_pkg;
 
   localparam logic [63:0] FEATURES = virtio_pkg::F_PLATFORM;
 
-  // A frame's key, as dpu0_ingress parses it, byte k of the key in bits
+  // A frame's key, as dpu0_esw parses it from its first beat, byte k of the key in bits
   // 8k + 7:8k:
   //   0      ingress vport
   //   1      KEY_IPV4 | KEY_L4 | KEY_FRAG | KEY_FIRST_FRAG
@@ -25,13 +25,27 @@ package dpu0_pkg;
   localparam logic [7:0] KEY_FRAG = 8'h04;
   localparam logic [7:0] KEY_FIRST_FRAG = 8'h08;
 
-  // The frame's DWs held while its key is looked up: through the ports.
-  localparam int HEAD_DWS = 10;
+  // The packet buffer: SLOTS slots of SLOT_BEATS beats, a frame to a slot.
+  localparam int BEAT       = 64;
+  localparam int SLOTS      = 64;
+  localparam int SLOT_BEATS = 32;
+  localparam int SLOT_W     = $clog2(SLOTS);
+  localparam int BEAT_W     = $clog2(SLOT_BEATS);
+  localparam int BUF_W      = SLOT_W + BEAT_W;
+  localparam int LEN_W      = $clog2(BEAT * SLOT_BEATS) + 1;
 
-  // The tag ahead of each frame on the CPU port, a DW: the vport it came in
-  // on, for a packet-in, or is to go out of, for a packet-out, in its low 16
-  // bits, as little-endian bytes, the rest zero.
-  localparam int TAG_LEN = 4;
+  // The frames each vport's queue and the CPU port's hold, beyond which a
+  // frame for it is dropped. The queues and those of the ingresses and the
+  // egresses take fewer than SLOTS: a frame always has a slot.
+  localparam int QDEPTH = 8;
+
+  // A frame in the packet buffer: its slot and bytes, and the vport it came
+  // in on or, a packet-out, is to go out of.
+  typedef struct packed {
+    logic [SLOT_W-1:0] slot;
+    logic [LEN_W-1:0]  len;
+    logic [2:0]        vport;
+  } desc_t;
 
   localparam int ENTRIES = 16;
   localparam int IDX_W   = $clog2(ENTRIES);

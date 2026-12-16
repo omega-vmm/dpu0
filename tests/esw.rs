@@ -1,6 +1,7 @@
 //! The eSwitch with no rules: each frame from a vport goes to the CPU port,
 //! a packet-in tagged with its vport, and each packet-out goes out the
-//! vport its tag names.
+//! vport its tag names, each through the packet buffer and its
+//! destination's queue.
 
 mod common;
 
@@ -130,4 +131,85 @@ fn a_host_link_reset_leaves_the_cpu_port() {
     assert_eq!(esw.packet_out(0, &frame), std::slice::from_ref(&frame));
     esw.ecpf.arrive(&frame);
     assert_eq!(esw.packet_in(), Some((0, frame)));
+}
+
+/// The frames each vport's queue and the CPU port's hold, as `dpu0_pkg`
+/// has it.
+const QDEPTH: usize = 8;
+
+/// Lengths about the packet buffer's 64-byte beats.
+const SIZES: [usize; 9] = [14, 60, 63, 64, 65, 127, 128, 129, 1514];
+
+#[test]
+fn frames_of_each_length_cross_the_eswitch() {
+    let mut esw = Esw::new();
+    for (i, len) in SIZES.into_iter().enumerate() {
+        let frame = pattern(70 + i as u64, len);
+        assert_eq!(
+            esw.packet_out(0, &frame),
+            std::slice::from_ref(&frame),
+            "{len} bytes out"
+        );
+        assert!(esw.packet_out(2, &frame).is_empty());
+        assert_eq!(
+            esw.host[1].recv(),
+            Some(frame.clone()),
+            "{len} bytes to the host"
+        );
+        esw.host[1].post(1);
+        assert!(esw.host[2].send(&frame).is_empty());
+        assert_eq!(esw.packet_in(), Some((3, frame.clone())), "{len} bytes in");
+        esw.ecpf.arrive(&frame);
+        assert_eq!(
+            esw.packet_in(),
+            Some((0, frame)),
+            "{len} bytes from the uplink"
+        );
+        esw.ecpf.post(2);
+    }
+}
+
+#[test]
+fn packet_ins_wait_in_their_queue_for_buffers() {
+    let mut esw = Esw::new();
+    let frames: Vec<_> = (0..POSTED as u64 + 3)
+        .map(|i| pattern(80 + i, 90))
+        .collect();
+    for frame in &frames {
+        assert!(esw.host[0].send(frame).is_empty());
+    }
+    for frame in &frames[..POSTED] {
+        assert_eq!(esw.packet_in(), Some((1, frame.clone())));
+    }
+    assert_eq!(esw.packet_in(), None);
+    esw.ecpf.post(3);
+    for frame in &frames[POSTED..] {
+        assert_eq!(esw.packet_in(), Some((1, frame.clone())), "after waiting");
+    }
+}
+
+#[test]
+fn a_full_queue_drops() {
+    let mut esw = Esw::new();
+    // The host function's buffers, the frame it holds, and its queue.
+    let room = POSTED + 1 + QDEPTH;
+    let frames: Vec<_> = (0..room as u64 + 2).map(|i| pattern(100 + i, 70)).collect();
+    for frame in &frames {
+        assert!(esw.packet_out(1, frame).is_empty());
+    }
+    esw.host[0].post(frames.len());
+    for frame in &frames[..room] {
+        assert_eq!(esw.host[0].recv().as_ref(), Some(frame));
+    }
+    assert_eq!(esw.host[0].recv(), None, "those past the queue dropped");
+}
+
+#[test]
+fn a_frame_longer_than_a_slot_is_dropped() {
+    let mut esw = Esw::new();
+    esw.ecpf.arrive(&pattern(110, 2049));
+    let frame = pattern(111, 100);
+    esw.ecpf.arrive(&frame);
+    assert_eq!(esw.packet_in(), Some((0, frame)), "the next goes on");
+    assert_eq!(esw.packet_in(), None);
 }
