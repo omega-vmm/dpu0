@@ -1,0 +1,14 @@
+[pcie]
+vendor-id = 0x1234
+device-id = 0x0d00
+revision-id = 0x01
+class-code = 0x020000
+bar0 = 0x1000
+
+# The eSwitch manager, on the DPU's own side.
+[link.ecpf.pcie]
+vendor-id = 0x1234
+device-id = 0x0d01
+revision-id = 0x01
+class-code = 0x020000
+bar0 = 0x1000

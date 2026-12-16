@@ -1,0 +1,13 @@
+addrmap dpu0_regs {
+    default regwidth = 32;
+    default accesswidth = 32;
+
+    reg {
+        desc = "Identifies the host's function: ASCII \"DPU0\".";
+        field { sw = r; hw = na; } value[31:0] = 0x44505530;
+    } ID @ 0x00;
+
+    reg {
+        field { sw = rw; hw = na; } value[31:0] = 0;
+    } SCRATCH @ 0x04;
+};

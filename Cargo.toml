@@ -1,0 +1,19 @@
+[package]
+name = "dpu0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chip-server.workspace = true
+pcie-sim.workspace = true
+
+[dev-dependencies]
+chip-server = { workspace = true, features = ["testing"] }
+pci-host.workspace = true
+
+[build-dependencies]
+chip-build.workspace = true
+
+[lints]
+workspace = true
