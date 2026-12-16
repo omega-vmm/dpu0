@@ -7,19 +7,27 @@ use common::{Esw, HOST_FNS};
 use dpu0::ecpf::regs::*;
 use pci_host::{BAR0, Function};
 
-const KEY_DWS: usize = 8;
-const KEY_IPV4: u8 = 1;
-const KEY_L4: u8 = 2;
-const KEY_FRAG: u8 = 4;
-const KEY_FIRST_FRAG: u8 = 8;
+/// A frame's key, as `dpu0_pkg` lays it out.
+const KEY_LEN: usize = 4 * TABLE_KEY_COUNT as usize;
+const KEY_VPORT: usize = 0;
+const KEY_FLAGS: usize = 1;
+const KEY_IPV4: u8 = 1 << 0;
+const KEY_L4: u8 = 1 << 1;
+const KEY_FRAG: u8 = 1 << 2;
+const KEY_FIRST_FRAG: u8 = 1 << 3;
+const KEY_DST_MAC: usize = 2;
+const KEY_ETHERTYPE: usize = 14;
+const KEY_IP_PROTO: usize = 16;
+const KEY_IP_DST: usize = 24;
+const KEY_DST_PORT: usize = 30;
+
 const UDP: u8 = 17;
 
-/// A rule: what of a frame's key it matches, as `dpu0_pkg` lays the key out,
-/// and its action.
+/// A rule: what of a frame's key it matches, and its action.
 #[derive(Clone, Copy, Debug, Default)]
 struct Rule {
-    key: [u8; 4 * KEY_DWS],
-    mask: [u8; 4 * KEY_DWS],
+    key: [u8; KEY_LEN],
+    mask: [u8; KEY_LEN],
     action: u32,
 }
 
@@ -36,34 +44,34 @@ impl Rule {
 
     /// Flags `mask`, those of `set` set and the rest clear.
     const fn flags(mut self, set: u8, mask: u8) -> Self {
-        self.key[1] |= set;
-        self.mask[1] |= mask;
+        self.key[KEY_FLAGS] |= set;
+        self.mask[KEY_FLAGS] |= mask;
         self
     }
 
     fn ingress(self, vport: u8) -> Self {
-        self.field(0, &[vport])
+        self.field(KEY_VPORT, &[vport])
     }
 
     fn dst_mac(self, mac: [u8; 6]) -> Self {
-        self.field(2, &mac)
+        self.field(KEY_DST_MAC, &mac)
     }
 
     fn ethertype(self, ethertype: u16) -> Self {
-        self.field(14, &ethertype.to_be_bytes())
+        self.field(KEY_ETHERTYPE, &ethertype.to_be_bytes())
     }
 
     fn ip_proto(self, proto: u8) -> Self {
-        self.flag(KEY_IPV4).field(16, &[proto])
+        self.flag(KEY_IPV4).field(KEY_IP_PROTO, &[proto])
     }
 
     /// The destination address's first `prefix` bytes.
     fn ip_dst(self, addr: [u8; 4], prefix: usize) -> Self {
-        self.flag(KEY_IPV4).field(24, &addr[..prefix])
+        self.flag(KEY_IPV4).field(KEY_IP_DST, &addr[..prefix])
     }
 
     fn dst_port(self, port: u16) -> Self {
-        self.flag(KEY_L4).field(30, &port.to_be_bytes())
+        self.flag(KEY_L4).field(KEY_DST_PORT, &port.to_be_bytes())
     }
 
     const fn forward(mut self, vport: u32) -> Self {
@@ -88,7 +96,7 @@ impl Esw {
 
     fn install(&mut self, index: u32, rule: &Rule) {
         self.set_reg(TABLE_INDEX, index);
-        for i in 0..KEY_DWS {
+        for i in 0..TABLE_KEY_COUNT as usize {
             let dw = |b: &[u8]| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
             let at = i as u64 * TABLE_KEY_STRIDE;
             self.set_reg(TABLE_KEY + at, dw(&rule.key));
@@ -149,7 +157,7 @@ fn the_table_has_its_size() {
     assert_eq!(info & TABLE_INFO_ENTRIES_MASK, 16);
     assert_eq!(
         (info & TABLE_INFO_KEY_DWS_MASK) >> TABLE_INFO_KEY_DWS_SHIFT,
-        KEY_DWS as u32
+        TABLE_KEY_COUNT as u32
     );
 }
 

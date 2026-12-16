@@ -41,11 +41,6 @@ regfile dpu0_flow_table {
 // The eSwitch manager's registers: the virtio PCI transport's, for its
 // queues, and the flow table's.
 addrmap dpu0_ecpf_regs {
-    default regwidth = 32;
-    default accesswidth = 32;
-    default sw = r;
-    default hw = na;
-
     external virtio_common_cfg COMMON @ 0x00;
     virtio_notify NOTIFY @ 0x40;
     virtio_isr ISR @ 0x44;

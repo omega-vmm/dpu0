@@ -7,8 +7,8 @@
  * c1pf0vfN, as a BlueField's.
  *
  * The queues are on the virtio PCI transport, whose registers vp_modern
- * drives, as split virtqueues (virtio 1.4, 2.7) of frames behind a 12-byte
- * struct virtio_net_hdr; the device is no virtio device, so this driver
+ * drives, as split virtqueues (virtio 1.4, 2.7) of frames behind a struct
+ * virtio_net_hdr_mrg_rxbuf; the device is no virtio device, so this driver
  * keeps the rings itself. Each chain is one descriptor; a receive buffer's
  * descriptor is its slot's, and a frame sent takes a free one.
  *
@@ -34,6 +34,7 @@
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
 #include <uapi/linux/virtio_config.h>
+#include <uapi/linux/virtio_net.h>
 #include <uapi/linux/virtio_pci.h>
 
 #include "gen/dpu0_ecpf_regs.h"
@@ -41,7 +42,7 @@
 #define DRV_NAME "dpu"
 
 #define DPU_MAX_VPORTS 8
-#define DPU_HDR_LEN 12 /* struct virtio_net_hdr_mrg_rxbuf */
+#define DPU_HDR_LEN sizeof(struct virtio_net_hdr_mrg_rxbuf)
 #define DPU_RX_BUF (DPU_HDR_LEN + VLAN_ETH_FRAME_LEN)
 /* The host's functions' controller, as the DPU's own is 0. */
 #define DPU_HOST_CONTROLLER 1

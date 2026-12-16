@@ -1,4 +1,5 @@
 `include "pcie_core.svh"
+`include "virtio_pci.svh"
 
 // A link's NF functions, the PF and its VFs, on the virtio PCI transport
 // (virtio_pci): each its own register block, the host's (dpu0_regs) or the
@@ -56,59 +57,11 @@ module dpu0_fns #(
   localparam int REGS_W = ECPF ? dpu0_ecpf_regs_pkg::DPU0_ECPF_REGS_MIN_ADDR_WIDTH
                                : dpu0_regs_pkg::DPU0_REGS_MIN_ADDR_WIDTH;
 
-  logic [NF-1:0]       m_axil_awvalid, m_axil_awready, m_axil_wvalid, m_axil_wready;
-  logic [NF-1:0]       m_axil_bvalid, m_axil_bready, m_axil_arvalid, m_axil_arready;
-  logic [NF-1:0]       m_axil_rvalid, m_axil_rready;
-  logic [REGS_W-1:0]   m_axil_awaddr, m_axil_araddr;
-  logic [31:0]         m_axil_wdata;
-  logic [3:0]          m_axil_wstrb;
-  logic [NF-1:0][31:0] m_axil_rdata;
-  logic [NF-1:0][1:0]  m_axil_bresp, m_axil_rresp;
-
-  logic [NF-1:0]       common_req, common_req_is_wr, common_rd_ack, common_wr_ack;
-  logic [NF-1:0][3:0]  common_dw;
-  logic [NF-1:0][31:0] common_wr_data, common_wr_biten, common_rd_data;
-  logic [NF-1:0]       notify, isr_queue, isr_config, dev_reset;
-  logic [NF-1:0][15:0] notify_queue;
-
-// Function f's register block, of addrmap `regs`.
-`define DPU0_REGS(regs) \
-    regs``_pkg::regs``__in_t  hwif_in; \
-    regs``_pkg::regs``__out_t hwif_out; \
-    regs u_regs ( \
-        .clk, \
-        .rst           (!rst_n || !fn_active[f]), \
-        .s_axil_awvalid(m_axil_awvalid[f]), .s_axil_awready(m_axil_awready[f]), \
-        .s_axil_awaddr (m_axil_awaddr),     .s_axil_awprot (3'b000), \
-        .s_axil_wvalid (m_axil_wvalid[f]),  .s_axil_wready (m_axil_wready[f]), \
-        .s_axil_wdata  (m_axil_wdata),      .s_axil_wstrb  (m_axil_wstrb), \
-        .s_axil_bvalid (m_axil_bvalid[f]),  .s_axil_bready (m_axil_bready[f]), \
-        .s_axil_bresp  (m_axil_bresp[f]),   .s_axil_arvalid(m_axil_arvalid[f]), \
-        .s_axil_arready(m_axil_arready[f]), .s_axil_araddr (m_axil_araddr), \
-        .s_axil_arprot (3'b000),            .s_axil_rvalid (m_axil_rvalid[f]), \
-        .s_axil_rready (m_axil_rready[f]),  .s_axil_rdata  (m_axil_rdata[f]), \
-        .s_axil_rresp  (m_axil_rresp[f]), \
-        .hwif_in, \
-        .hwif_out \
-    ); \
-    assign common_req[f]            = hwif_out.COMMON.req; \
-    assign common_dw[f]             = hwif_out.COMMON.addr[5:2]; \
-    assign common_req_is_wr[f]      = hwif_out.COMMON.req_is_wr; \
-    assign common_wr_data[f]        = hwif_out.COMMON.wr_data; \
-    assign common_wr_biten[f]       = hwif_out.COMMON.wr_biten; \
-    assign hwif_in.COMMON.rd_ack    = common_rd_ack[f]; \
-    assign hwif_in.COMMON.rd_data   = common_rd_data[f]; \
-    assign hwif_in.COMMON.wr_ack    = common_wr_ack[f]; \
-    assign notify[f]                = hwif_out.NOTIFY.QUEUE.swmod; \
-    assign notify_queue[f]          = hwif_out.NOTIFY.QUEUE.value; \
-    assign hwif_in.ISR.QUEUE.hwset  = isr_queue[f]; \
-    assign hwif_in.ISR.CONFIG.hwset = isr_config[f]; \
-    assign hwif_in.ISR.QUEUE.hwclr  = dev_reset[f]; \
-    assign hwif_in.ISR.CONFIG.hwclr = dev_reset[f]
+  `VIRTIO_PCI_WIRES;
 
   for (genvar f = 0; f < NF; f++) begin : g_fn
     if (ECPF) begin : g_mgr
-      `DPU0_REGS(dpu0_ecpf_regs);
+      `VIRTIO_PCI_REGS(dpu0_ecpf_regs, f);
       assign table_req              = hwif_out.TABLE.req;
       assign table_req_is_wr        = hwif_out.TABLE.req_is_wr;
       assign table_addr             = hwif_out.TABLE.addr;
@@ -118,11 +71,9 @@ module dpu0_fns #(
       assign hwif_in.TABLE.rd_data  = table_rd_data;
       assign hwif_in.TABLE.wr_ack   = table_wr_ack;
     end else begin : g_host
-      `DPU0_REGS(dpu0_regs);
+      `VIRTIO_PCI_REGS(dpu0_regs, f);
     end
   end
-
-`undef DPU0_REGS
 
   if (ECPF && NF != 1) begin : g_check
     $error("the eSwitch manager is one function: NF is %0d", NF);

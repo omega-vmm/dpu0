@@ -1,23 +1,8 @@
 `include "virtio_pci.rdl"
 // The registers of each of the host's virtio-net functions.
 addrmap dpu0_regs {
-    default regwidth = 32;
-    default accesswidth = 32;
-    default sw = r;
-    default hw = na;
-
     external virtio_common_cfg COMMON @ 0x00;
     virtio_notify NOTIFY @ 0x40;
     virtio_isr ISR @ 0x44;
-
-    regfile {
-        virtio_pci_cap = 4;
-        desc = "struct virtio_net_config, unused: no feature that gives it
-                meaning is offered.";
-        reg { field {} MAC[31:0] = 0; } MAC_LO @ 0x0;
-        reg {
-            field {} MAC[15:0] = 0;
-            field {} STATUS[31:16] = 0;
-        } MAC_HI @ 0x4;
-    } DEVICE @ 0x48;
+    virtio_net_config DEVICE @ 0x48;
 };
