@@ -4,10 +4,11 @@
 //
 // Each frame from the uplink, the host or the CPU port goes into the packet
 // buffer, a slot each, through the source's dpu0_ingress, and then is
-// classified, one at a time. One from the uplink or the host is looked up
-// in the flow table (dpu0_table): a rule forwards it to a vport or drops
-// it, and a miss, as a BlueField's slow path, goes to the CPU port as a
-// packet-in tagged with its vport. A packet-out from the CPU port goes to
+// classified, one at a time. One from the uplink or the host is parsed
+// (dpu0_parser) and its key looked up in the flow table (dpu0_table),
+// which the eSwitch manager's commands write (dpu0_ctrl): a rule forwards
+// it to a vport or drops it, and a miss, as a BlueField's slow path, goes
+// to the CPU port as a packet-in tagged with its vport. A packet-out from the CPU port goes to
 // the vport its tag names, or is dropped if there is none. Each vport and
 // the CPU port has a queue, and a frame for a full one is dropped; each
 // destination's dpu0_egress takes its frames out, the host's functions in
@@ -58,16 +59,17 @@ module dpu0_esw
     input  logic [31:0]            cpu_tx_tag,
     output logic                   cpu_tx_ready,
 
-    // The flow table's registers, the eSwitch manager's, and their reset.
+    // The flow table's commands, the eSwitch manager's (dpu0_ctrl), and
+    // their reset.
     input  logic                   table_rst,
-    input  logic                   table_req,
-    input  logic                   table_req_is_wr,
-    input  logic [6:0]             table_addr,
-    input  logic [31:0]            table_wr_data,
-    input  logic [31:0]            table_wr_biten,
-    output logic                   table_rd_ack,
-    output logic [31:0]            table_rd_data,
-    output logic                   table_wr_ack,
+    input  logic                   table_set,
+    input  logic                   table_del,
+    input  logic [IDX_W-1:0]       table_entry,
+    input  logic [KEY_W-1:0]       table_key,
+    input  logic [KEY_W-1:0]       table_mask,
+    input  action_t                table_action,
+    output logic [63:0]            table_packets,
+    output logic [63:0]            table_bytes,
 
     output logic                   busy
 );
@@ -222,33 +224,12 @@ module dpu0_esw
     h  = head[c];
   end
 
-  function automatic logic [7:0] b(int i);
-    return h[8*i+:8];
-  endfunction
-
-  logic ipv4, first, frag, l4;
-  logic [7:0] k[32];
-
-  assign ipv4  = cd.len >= LEN_W'(34) && b(12) == 8'h08 && b(13) == 8'h00 && b(14)[7:4] == 4'd4;
-  // Fragment offset zero; with More Fragments, a fragment.
-  assign first = b(20)[4:0] == '0 && b(21) == '0;
-  assign frag  = ipv4 && (b(20)[5] || !first);
-  assign l4    = ipv4 && cd.len >= LEN_W'(38) && b(14)[3:0] == 4'd5 && first &&
-                 (b(23) == 8'd6 || b(23) == 8'd17);
-
-  always_comb begin
-    for (int i = 0; i < 32; i++) k[i] = '0;
-    k[0] = 8'(cd.vport);
-    k[1] = (ipv4 ? KEY_IPV4 : 8'h00) | (l4 ? KEY_L4 : 8'h00) | (frag ? KEY_FRAG : 8'h00) |
-           (frag && first ? KEY_FIRST_FRAG : 8'h00);
-    for (int i = 0; i < 14; i++) k[2+i] = b(i);
-    if (ipv4) begin
-      k[16] = b(23);
-      for (int i = 0; i < 8; i++) k[20+i] = b(26 + i);
-    end
-    if (l4) for (int i = 0; i < 4; i++) k[28+i] = b(34 + i);
-    for (int i = 0; i < 32; i++) key[8*i+:8] = k[i];
-  end
+  dpu0_parser u_parser (
+      .head (h),
+      .len  (cd.len),
+      .vport(cd.vport),
+      .key
+  );
 
   logic             hit, looked_up;
   logic [IDX_W-1:0] hit_index;
@@ -256,19 +237,17 @@ module dpu0_esw
 
   assign looked_up = classified != '0 && c != CPU;
 
-  dpu0_table #(
-      .VPORTS(VPORTS)
-  ) u_table (
+  dpu0_table u_table (
       .clk,
-      .rst        (table_rst),
-      .req        (table_req),
-      .req_is_wr  (table_req_is_wr),
-      .addr       (table_addr),
-      .wr_data    (table_wr_data),
-      .wr_biten   (table_wr_biten),
-      .rd_ack     (table_rd_ack),
-      .rd_data    (table_rd_data),
-      .wr_ack     (table_wr_ack),
+      .rst          (table_rst),
+      .set          (table_set),
+      .del          (table_del),
+      .entry        (table_entry),
+      .set_key      (table_key),
+      .set_mask     (table_mask),
+      .set_action   (table_action),
+      .entry_packets(table_packets),
+      .entry_bytes  (table_bytes),
       .key,
       .hit,
       .hit_index,

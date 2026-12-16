@@ -27,6 +27,7 @@ module dpu0 #(
 );
 
   import dpu0_pcie_pkg::*;
+  import dpu0_pkg::*;
 
   // The uplink is vport 0, the host's function f vport 1 + f.
   localparam int HOST_NF = 1 + TOTAL_VFS;
@@ -77,10 +78,12 @@ module dpu0 #(
   logic [31:0]        cpu_rx_tag, cpu_tx_tag;
   logic               host_busy, cpu_busy;
 
-  // The flow table's registers, on the eSwitch manager.
-  logic        table_rst, table_req, table_req_is_wr, table_rd_ack, table_wr_ack;
-  logic [6:0]  table_addr;
-  logic [31:0] table_wr_data, table_wr_biten, table_rd_data;
+  // The flow table's commands, from the eSwitch manager.
+  logic             table_rst, table_set, table_del;
+  logic [IDX_W-1:0] table_entry;
+  logic [KEY_W-1:0] table_key, table_mask;
+  action_t          table_action;
+  logic [63:0]      table_packets, table_bytes;
 
   dpu0_fns #(
       .ECPF     (1'b0),
@@ -102,20 +105,18 @@ module dpu0 #(
       .eth_tx_valid(host_tx_valid), .eth_tx_last(host_tx_last), .eth_tx_bytes(host_tx_bytes),
       .eth_tx_data (host_tx_data),  .eth_tx_pair(host_tx_fn),  .eth_tx_ready(host_tx_ready),
       /* verilator lint_off PINCONNECTEMPTY */
-      .eth_tx_tag  (),
+      .eth_tx_tag   (),
+      .table_rst    (),
+      .table_set    (),
+      .table_del    (),
+      .table_entry  (),
+      .table_key    (),
+      .table_mask   (),
+      .table_action (),
       /* verilator lint_on PINCONNECTEMPTY */
-      /* verilator lint_off PINCONNECTEMPTY */
-      .table_rst      (),
-      .table_req      (),
-      .table_req_is_wr(),
-      .table_addr     (),
-      .table_wr_data  (),
-      .table_wr_biten (),
-      /* verilator lint_on PINCONNECTEMPTY */
-      .table_rd_ack   (1'b0),
-      .table_rd_data  ('0),
-      .table_wr_ack   (1'b0),
-      .busy           (host_busy)
+      .table_packets('0),
+      .table_bytes  ('0),
+      .busy         (host_busy)
   );
 
   dpu0_fns #(
@@ -141,14 +142,14 @@ module dpu0 #(
       .eth_tx_pair (),
       /* verilator lint_on PINCONNECTEMPTY */
       .table_rst,
-      .table_req,
-      .table_req_is_wr,
-      .table_addr,
-      .table_wr_data,
-      .table_wr_biten,
-      .table_rd_ack,
-      .table_rd_data,
-      .table_wr_ack,
+      .table_set,
+      .table_del,
+      .table_entry,
+      .table_key,
+      .table_mask,
+      .table_action,
+      .table_packets,
+      .table_bytes,
       .busy        (cpu_busy)
   );
 

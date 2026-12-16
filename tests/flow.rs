@@ -1,14 +1,27 @@
-//! The eSwitch's flow table: rules a frame's key is looked up in, through
-//! the eSwitch manager's registers.
+//! The eSwitch's flow table: rules a frame's key is looked up in, written
+//! by commands on the eSwitch manager's controlq.
 
 mod common;
 
 use common::{Esw, VPORTS};
 use dpu0::ecpf::regs::*;
-use pci_host::{BAR0, Function};
+use virtio_bindings::virtio_net::{VIRTIO_NET_ERR, VIRTIO_NET_OK};
+
+/// The eSwitch manager's controlq, after its queue pair.
+const CTRLQ: u16 = 2;
+
+/// A command, as `dpu0_ctrl` lays it out.
+const CLASS_TABLE: u8 = 0;
+const TABLE_SET: u8 = 0;
+const TABLE_DEL: u8 = 1;
+const TABLE_READ: u8 = 2;
+const ACTION_FORWARD: u8 = 0;
+const ACTION_DROP: u8 = 1;
+/// `TABLE_READ`'s result: frames and bytes.
+const COUNTERS_LEN: usize = 16;
 
 /// A frame's key, as `dpu0_pkg` lays it out.
-const KEY_LEN: usize = 4 * TABLE_KEY_COUNT as usize;
+const KEY_LEN: usize = 32;
 const KEY_VPORT: usize = 0;
 const KEY_FLAGS: usize = 1;
 const KEY_IPV4: u8 = 1 << 0;
@@ -28,7 +41,8 @@ const UDP: u8 = 17;
 struct Rule {
     key: [u8; KEY_LEN],
     mask: [u8; KEY_LEN],
-    action: u32,
+    action: u8,
+    vport: u16,
 }
 
 impl Rule {
@@ -74,42 +88,64 @@ impl Rule {
         self.flag(KEY_L4).field(KEY_DST_PORT, &port.to_be_bytes())
     }
 
-    const fn forward(mut self, vport: u32) -> Self {
-        self.action = TABLE_ACTION_VALID_MASK | vport;
+    const fn forward(mut self, vport: u16) -> Self {
+        self.action = ACTION_FORWARD;
+        self.vport = vport;
         self
     }
 
     const fn drop(mut self) -> Self {
-        self.action = TABLE_ACTION_VALID_MASK | TABLE_ACTION_DROP_MASK;
+        self.action = ACTION_DROP;
         self
+    }
+
+    /// The `TABLE_SET` command that puts it in entry `index`.
+    fn set(&self, index: u16) -> Vec<u8> {
+        let mut cmd = head(TABLE_SET, index);
+        cmd.extend([self.action, 0]);
+        cmd.extend(self.vport.to_le_bytes());
+        cmd.extend(self.key);
+        cmd.extend(self.mask);
+        cmd
     }
 }
 
+/// A command's class, command and entry.
+fn head(command: u8, index: u16) -> Vec<u8> {
+    let [lo, hi] = index.to_le_bytes();
+    vec![CLASS_TABLE, command, lo, hi]
+}
+
+const OK: u8 = VIRTIO_NET_OK as u8;
+const ERR: u8 = VIRTIO_NET_ERR as u8;
+
 impl Esw {
-    fn set_reg(&mut self, at: u64, value: u32) {
-        self.ecpf.d.dev.mem_write(BAR0 + at, 0xf, value);
+    /// What the device writes for `cmd`, given `room` bytes to write.
+    fn command(&mut self, cmd: &[u8], room: usize) -> Vec<u8> {
+        let d = &mut self.ecpf.d;
+        let mut bufs = vec![d.data(cmd, 0)];
+        let out = d.buffer(room, true);
+        if room > 0 {
+            bufs.push(out);
+        }
+        let len = d.run(CTRLQ, &bufs) as usize;
+        d.mem(out.addr, len)
     }
 
-    fn install(&mut self, index: u32, rule: &Rule) {
-        self.set_reg(TABLE_INDEX, index);
-        for i in 0..TABLE_KEY_COUNT as usize {
-            let dw = |b: &[u8]| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
-            let at = i as u64 * TABLE_KEY_STRIDE;
-            self.set_reg(TABLE_KEY + at, dw(&rule.key));
-            self.set_reg(TABLE_MASK + at, dw(&rule.mask));
-        }
-        self.set_reg(TABLE_ACTION, rule.action);
-        self.set_reg(TABLE_COMMIT, 1);
+    fn install(&mut self, index: u16, rule: &Rule) {
+        assert_eq!(self.command(&rule.set(index), 1), [OK]);
+    }
+
+    fn remove(&mut self, index: u16) {
+        assert_eq!(self.command(&head(TABLE_DEL, index), 1), [OK]);
     }
 
     /// Entry `index`'s frames and bytes.
-    fn counters(&mut self, index: u32) -> (u64, u64) {
-        self.set_reg(TABLE_INDEX, index);
-        self.set_reg(TABLE_SNAPSHOT, 1);
-        let u64_of = |lo: u32, hi: u32| u64::from(hi) << 32 | u64::from(lo);
-        let packets = u64_of(self.reg(TABLE_PACKETS_LO), self.reg(TABLE_PACKETS_HI));
-        let bytes = u64_of(self.reg(TABLE_BYTES_LO), self.reg(TABLE_BYTES_HI));
-        (packets, bytes)
+    fn counters(&mut self, index: u16) -> (u64, u64) {
+        let r = self.command(&head(TABLE_READ, index), COUNTERS_LEN + 1);
+        assert_eq!(r[COUNTERS_LEN..], [OK]);
+        let u64_at = |at: usize| u64::from_le_bytes(r[at..at + 8].try_into().unwrap());
+        (u64_at(0), u64_at(8))
     }
 }
 
@@ -149,12 +185,7 @@ fn udp(dst: [u8; 4], port: u16) -> Vec<u8> {
 #[test]
 fn the_table_has_its_size() {
     let mut esw = Esw::new();
-    let info = esw.reg(TABLE_INFO);
-    assert_eq!(info & TABLE_INFO_ENTRIES_MASK, 16);
-    assert_eq!(
-        (info & TABLE_INFO_KEY_DWS_MASK) >> TABLE_INFO_KEY_DWS_SHIFT,
-        TABLE_KEY_COUNT as u32
-    );
+    assert_eq!(esw.reg(ENTRIES), 16);
 }
 
 #[test]
@@ -286,28 +317,56 @@ fn a_frame_shorter_than_its_key_is_looked_up() {
 }
 
 #[test]
-fn a_rule_committed_again_replaces_it_and_its_counters() {
+fn a_rule_set_again_replaces_it_and_its_counters() {
     let mut esw = Esw::new();
     esw.install(0, &Rule::default().ingress(1).drop());
     let f = frame(A, 0x88b5, &[6; 70]);
     assert!(esw.host[0].send(&f).is_empty());
     assert_eq!(esw.counters(0).0, 1);
-    esw.install(0, &Rule::default().ingress(1));
+    esw.install(0, &Rule::default().ingress(1).forward(0));
     assert_eq!(esw.counters(0), (0, 0));
-    assert!(esw.host[0].send(&f).is_empty());
-    assert_eq!(esw.packet_in(), Some((1, f)), "an invalid rule misses");
+    assert_eq!(esw.host[0].send(&f), std::slice::from_ref(&f));
 }
 
 #[test]
-fn a_rule_to_a_vport_past_the_last_drops() {
+fn a_rule_deleted_misses() {
     let mut esw = Esw::new();
-    esw.install(0, &Rule::default().ingress(0).forward(u32::from(VPORTS)));
-    esw.ecpf.arrive(&frame(A, 0x88b5, &[7; 60]));
-    assert_eq!(esw.packet_in(), None);
-    for host in &mut esw.host {
-        assert_eq!(host.recv(), None);
+    esw.install(0, &Rule::default().ingress(1).drop());
+    esw.remove(0);
+    let f = frame(A, 0x88b5, &[7; 60]);
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.packet_in(), Some((1, f)));
+}
+
+#[test]
+fn commands_the_table_cannot_carry_out_are_refused() {
+    let mut esw = Esw::new();
+    let rule = Rule::default().ingress(1).drop();
+    let mut bad_class = head(TABLE_DEL, 0);
+    bad_class[0] = 1;
+    let mut bad_action = rule.set(0);
+    bad_action[4] = 2;
+    let set = rule.set(0);
+    for (cmd, why) in [
+        (rule.set(16), "an entry past the table"),
+        (rule.forward(VPORTS).set(0), "a vport past the last"),
+        (bad_action, "an action unknown"),
+        (bad_class, "a class unknown"),
+        (head(3, 0), "a command unknown"),
+        (set[..set.len() - 1].to_vec(), "a rule cut short"),
+        (head(TABLE_DEL, 0)[..3].to_vec(), "a command cut short"),
+    ] {
+        assert_eq!(esw.command(&cmd, 1), [ERR], "{why}");
     }
-    assert_eq!(esw.counters(0).0, 1);
+    assert_eq!(
+        esw.command(&head(TABLE_READ, 0), COUNTERS_LEN),
+        [ERR],
+        "no room for the counters"
+    );
+    assert_eq!(esw.command(&rule.set(0), 0), [], "no room for the ack");
+    let f = frame(A, 0x88b5, &[12; 60]);
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.packet_in(), Some((1, f)), "no rule set");
 }
 
 #[test]

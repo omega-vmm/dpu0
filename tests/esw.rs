@@ -10,9 +10,9 @@ use dpu0::ecpf::regs::{VPORTS as VPORTS_REG, VPORTS_VPORTS_MASK};
 use pci_host::pattern;
 
 #[test]
-fn the_eswitch_manager_has_a_queue_pair_and_counts_the_vports() {
+fn the_eswitch_manager_has_a_queue_pair_and_a_controlq_and_counts_the_vports() {
     let mut esw = Esw::new();
-    assert_eq!(esw.ecpf.d.vqs.len(), 2);
+    assert_eq!(esw.ecpf.d.vqs.len(), 3);
     assert_eq!(esw.reg(VPORTS_REG) & VPORTS_VPORTS_MASK, u32::from(VPORTS));
 }
 

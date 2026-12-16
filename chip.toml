@@ -15,8 +15,9 @@ msix = { vectors = 3, table-offset = 0x1000 }
 sriov = { total-vfs = 2, vf-device-id = 0x1041 }
 
 # The eSwitch manager, on the DPU's own side: the CPU port's queue pair,
-# through which its driver represents each vport. Its queues are on the
-# virtio PCI transport; it is no virtio device.
+# through which its driver represents each vport, and a controlq, of the
+# flow table's commands. Its queues are on the virtio PCI transport; it is
+# no virtio device.
 [link.ecpf]
 e2e = "dpu ecpf"
 # The DPU's OS: Ubuntu, as NVIDIA's is.
@@ -28,5 +29,6 @@ device-id = 0x0d01
 revision-id = 0x01
 class-code = 0x020000
 bar0 = 0x2000
-# Configuration changes, then a vector for each queue.
+# Configuration changes, then a vector for each queue of the pair; the
+# controlq is polled.
 msix = { vectors = 3, table-offset = 0x1000 }

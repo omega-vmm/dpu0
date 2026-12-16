@@ -18,15 +18,17 @@
  *
  * A tc flower rule on a representor's ingress, matching what of a frame
  * the eSwitch's key holds and redirecting to another representor or
- * dropping, goes in the eSwitch's flow table (ecpf.rdl, TABLE), to take
- * the represented vport's frames from then on; a frame no rule takes still
- * comes up its representor. The table's lowest numbered rule wins, so a
+ * dropping, goes in the eSwitch's flow table by a command on the controlq
+ * (dpu0_ctrl), to take the represented vport's frames from then on; a frame
+ * no rule takes still comes up its representor. The controlq is polled: a
+ * command waits for the one before it under table_lock. The table's lowest numbered rule wins, so a
  * rule goes between those of tc priorities before and after its own, and
  * none moves: each keeps its counters.
  */
 #include <asm/unaligned.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/mutex.h>
 #include <linux/etherdevice.h>
 #include <linux/if_vlan.h>
@@ -47,6 +49,8 @@
 
 #define DPU_RXQ 0
 #define DPU_TXQ 1
+#define DPU_CTRLQ 2
+#define DPU_CTRL_TIMEOUT_US (5 * USEC_PER_SEC)
 #define DPU_HDR_LEN sizeof(struct virtio_net_hdr_mrg_rxbuf)
 /* The CPU port's tag: the vport, le16, then two zero bytes. */
 #define DPU_TAG_LEN 4
@@ -55,10 +59,10 @@
 /* The host's functions' controller, as the DPU's own is 0. */
 #define DPU_HOST_CONTROLLER 1
 
+#define DESC_F_NEXT 1
 #define DESC_F_WRITE 2
 
 #define REG(field) offsetof(dpu0_ecpf_regs_t, field)
-#define TABLE(field) REG(TABLE.field)
 
 /* A frame's key, as the eSwitch parses it (dpu0_pkg). */
 #define KEY_LEN 32
@@ -76,6 +80,41 @@
 #define KEY_IP_DST 24
 #define KEY_SRC_PORT 28
 #define KEY_DST_PORT 30
+
+/* A command on the controlq, and the result of one that has one (dpu0_ctrl). */
+#define DPU_CLASS_TABLE 0
+#define DPU_TABLE_SET 0
+#define DPU_TABLE_DEL 1
+#define DPU_TABLE_READ 2
+#define DPU_ACTION_FORWARD 0
+#define DPU_ACTION_DROP 1
+
+struct dpu_cmd {
+	u8 class;
+	u8 command;
+	__le16 entry;
+	u8 action;
+	u8 reserved;
+	__le16 vport;
+	u8 key[KEY_LEN];
+	u8 mask[KEY_LEN];
+} __packed;
+
+#define DPU_CMD_HEAD offsetof(struct dpu_cmd, action)
+
+struct dpu_counters {
+	__le64 packets;
+	__le64 bytes;
+} __packed;
+
+/* What the controlq's chain points to: a command, then its result and ack. */
+struct dpu_ctrl_buf {
+	struct dpu_cmd cmd;
+	union {
+		struct dpu_counters counters;
+		u8 out[sizeof(struct dpu_counters) + 1];
+	};
+};
 
 struct dpu_desc {
 	__le64 addr;
@@ -149,7 +188,8 @@ struct dpu_rule {
 	u32 prio;
 	u8 key[KEY_LEN];
 	u8 mask[KEY_LEN];
-	u32 action;
+	u8 action;
+	u16 vport;
 	u64 carried_packets;
 	u64 carried_bytes;
 	u64 reported_packets;
@@ -170,10 +210,14 @@ struct dpu {
 	struct dpu_ring tx;
 	u16 nports;
 	struct dpu_port **ports;
-	/* The flow table's entries, under table_lock. */
+	/* The flow table's entries and the controlq, under table_lock. */
 	struct mutex table_lock;
 	u16 entries;
 	struct dpu_rule *rules;
+	struct dpu_ring ctrl;
+	struct dpu_ctrl_buf *ctrl_buf;
+	dma_addr_t ctrl_dma;
+	bool ctrl_broken;
 };
 
 static struct device *dpu_dev(struct dpu_ring *r)
@@ -181,15 +225,23 @@ static struct device *dpu_dev(struct dpu_ring *r)
 	return &r->dpu->pdev->dev;
 }
 
-static void dpu_ring_post(struct dpu_ring *r, u16 id, dma_addr_t addr,
-			  u32 len, bool write)
+/* Descriptor `id`, the next after it id + 1 with DESC_F_NEXT. */
+static void dpu_ring_desc(struct dpu_ring *r, u16 id, dma_addr_t addr,
+			  u32 len, u16 flags)
 {
 	struct dpu_desc *d = &r->desc[id];
 
 	d->addr = cpu_to_le64(addr);
 	d->len = cpu_to_le32(len);
-	d->flags = cpu_to_le16(write ? DESC_F_WRITE : 0);
-	d->next = 0;
+	d->flags = cpu_to_le16(flags);
+	d->next = cpu_to_le16(id + 1);
+}
+
+/* Makes the chain from descriptor `id` available. */
+static void dpu_ring_post(struct dpu_ring *r, u16 id, dma_addr_t addr,
+			  u32 len, u16 flags)
+{
+	dpu_ring_desc(r, id, addr, len, flags);
 	r->avail->ring[r->avail_idx & (r->size - 1)] = cpu_to_le16(id);
 	dma_wmb();
 	r->avail->idx = cpu_to_le16(++r->avail_idx);
@@ -238,7 +290,7 @@ static int dpu_rx_fill(struct dpu_ring *r, u16 id)
 	b->skb = skb;
 	b->dma = dma;
 	b->len = DPU_RX_BUF;
-	dpu_ring_post(r, id, dma, DPU_RX_BUF, true);
+	dpu_ring_post(r, id, dma, DPU_RX_BUF, DESC_F_WRITE);
 	return 0;
 }
 
@@ -279,7 +331,7 @@ static int dpu_rx(struct dpu *dpu, int budget)
 				port->ndev->stats.rx_dropped++;
 			dma_sync_single_for_device(dpu_dev(r), dma, DPU_RX_BUF,
 						   DMA_FROM_DEVICE);
-			dpu_ring_post(r, id, dma, DPU_RX_BUF, true);
+			dpu_ring_post(r, id, dma, DPU_RX_BUF, DESC_F_WRITE);
 			continue;
 		}
 		dma_unmap_single_attrs(dpu_dev(r), dma, DPU_RX_BUF,
@@ -388,7 +440,7 @@ static netdev_tx_t dpu_xmit(struct sk_buff *skb, struct net_device *ndev)
 	b->skb = skb;
 	b->dma = dma;
 	b->len = skb->len;
-	dpu_ring_post(r, id, dma, skb->len, false);
+	dpu_ring_post(r, id, dma, skb->len, 0);
 	if (!r->nfree)
 		dpu_stop_queues(port->dpu);
 	spin_unlock(&r->lock);
@@ -542,11 +594,11 @@ static int dpu_flower_key(struct dpu_port *port, struct flow_rule *rule,
 	return 0;
 }
 
-/* The ACTION of `rule`: a redirect to a representor of the same eSwitch,
- * or a drop.
+/* The action of `rule` for `r`: a redirect to a representor of the same
+ * eSwitch, or a drop.
  */
 static int dpu_flower_action(struct dpu_port *port, struct flow_rule *rule,
-			     u32 *action, struct netlink_ext_ack *extack)
+			     struct dpu_rule *r, struct netlink_ext_ack *extack)
 {
 	const struct flow_action_entry *act;
 	struct dpu_port *to;
@@ -560,8 +612,7 @@ static int dpu_flower_action(struct dpu_port *port, struct flow_rule *rule,
 	act = &rule->action.entries[0];
 	switch (act->id) {
 	case FLOW_ACTION_DROP:
-		*action = DPU0_FLOW_TABLE__ACTION__VALID_bm |
-			  DPU0_FLOW_TABLE__ACTION__DROP_bm;
+		r->action = DPU_ACTION_DROP;
 		return 0;
 	case FLOW_ACTION_REDIRECT:
 		if (!act->dev || act->dev->netdev_ops != &dpu_netdev_ops)
@@ -569,7 +620,8 @@ static int dpu_flower_action(struct dpu_port *port, struct flow_rule *rule,
 		to = netdev_priv(act->dev);
 		if (to->dpu != port->dpu)
 			break;
-		*action = DPU0_FLOW_TABLE__ACTION__VALID_bm | to->vport;
+		r->action = DPU_ACTION_FORWARD;
+		r->vport = to->vport;
 		return 0;
 	default:
 		break;
@@ -578,61 +630,100 @@ static int dpu_flower_action(struct dpu_port *port, struct flow_rule *rule,
 	return -EOPNOTSUPP;
 }
 
-static void dpu_table_write(struct dpu *dpu, u16 index, const u8 *key,
-			    const u8 *mask, u32 action)
+/* Runs the command in ctrl_buf, `in` bytes of it, with room for `out`
+ * bytes of result: 0 once the eSwitch has carried it out. A command that
+ * times out leaves its chain to the device, and the controlq broken.
+ */
+static int dpu_ctrl(struct dpu *dpu, size_t in, size_t out)
 {
-	unsigned int i;
+	struct dpu_ring *r = &dpu->ctrl;
+	bool used;
+	u32 len;
+	u16 id;
 
-	iowrite32(index, dpu->regs + TABLE(INDEX));
-	for (i = 0; i < KEY_LEN / 4; i++) {
-		iowrite32(get_unaligned_le32(key + 4 * i),
-			  dpu->regs + TABLE(KEY) + 4 * i);
-		iowrite32(get_unaligned_le32(mask + 4 * i),
-			  dpu->regs + TABLE(MASK) + 4 * i);
+	lockdep_assert_held(&dpu->table_lock);
+	if (dpu->ctrl_broken)
+		return -EIO;
+	dpu_ring_desc(r, 1, dpu->ctrl_dma + offsetof(struct dpu_ctrl_buf, out),
+		      out + 1, DESC_F_WRITE);
+	dpu_ring_post(r, 0, dpu->ctrl_dma, in, DESC_F_NEXT);
+	dpu_ring_kick(r);
+	if (read_poll_timeout(dpu_ring_used, used, used, 10, DPU_CTRL_TIMEOUT_US,
+			      false, r, &id, &len)) {
+		dpu->ctrl_broken = true;
+		return -ETIMEDOUT;
 	}
-	iowrite32(action, dpu->regs + TABLE(ACTION));
-	iowrite32(DPU0_FLOW_TABLE__COMMIT__COMMIT_bm, dpu->regs + TABLE(COMMIT));
+	/* The ack is the last byte written. */
+	if (id || len != out + 1 || dpu->ctrl_buf->out[out] != VIRTIO_NET_OK)
+		return -EIO;
+	return 0;
 }
 
-static void dpu_table_clear(struct dpu *dpu, u16 index)
+/* The head of a command on entry `index`. */
+static struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 command, u16 index)
 {
-	static const u8 none[KEY_LEN];
+	struct dpu_cmd *c = &dpu->ctrl_buf->cmd;
 
-	dpu_table_write(dpu, index, none, none, 0);
+	memset(c, 0, sizeof(*c));
+	c->class = DPU_CLASS_TABLE;
+	c->command = command;
+	c->entry = cpu_to_le16(index);
+	return c;
 }
 
-static u64 dpu_read64(struct dpu *dpu, unsigned int lo, unsigned int hi)
+static int dpu_table_write(struct dpu *dpu, u16 index,
+			   const struct dpu_rule *r)
 {
-	return ioread32(dpu->regs + lo) |
-	       (u64)ioread32(dpu->regs + hi) << 32;
+	struct dpu_cmd *c = dpu_cmd(dpu, DPU_TABLE_SET, index);
+
+	c->action = r->action;
+	c->vport = cpu_to_le16(r->vport);
+	memcpy(c->key, r->key, KEY_LEN);
+	memcpy(c->mask, r->mask, KEY_LEN);
+	return dpu_ctrl(dpu, sizeof(*c), 0);
+}
+
+static int dpu_table_clear(struct dpu *dpu, u16 index)
+{
+	dpu_cmd(dpu, DPU_TABLE_DEL, index);
+	return dpu_ctrl(dpu, DPU_CMD_HEAD, 0);
 }
 
 /* The counts of entry `index`, and of the rule there, which they add to. */
-static void dpu_table_counts(struct dpu *dpu, u16 index, u64 *packets,
-			     u64 *bytes)
+static int dpu_table_counts(struct dpu *dpu, u16 index, u64 *packets,
+			    u64 *bytes)
 {
-	iowrite32(index, dpu->regs + TABLE(INDEX));
-	iowrite32(DPU0_FLOW_TABLE__SNAPSHOT__SNAPSHOT_bm,
-		  dpu->regs + TABLE(SNAPSHOT));
-	*packets = dpu_read64(dpu, TABLE(PACKETS_LO), TABLE(PACKETS_HI));
-	*bytes = dpu_read64(dpu, TABLE(BYTES_LO), TABLE(BYTES_HI));
+	struct dpu_counters *c = &dpu->ctrl_buf->counters;
+	int err;
+
+	dpu_cmd(dpu, DPU_TABLE_READ, index);
+	err = dpu_ctrl(dpu, DPU_CMD_HEAD, sizeof(*c));
+	if (err)
+		return err;
+	*packets = le64_to_cpu(c->packets);
+	*bytes = le64_to_cpu(c->bytes);
+	return 0;
 }
 
 /* Moves the rule at `from` to the free entry `to`: its frames match one
  * entry or the other throughout, and the counts of `from` are carried.
  */
-static void dpu_rule_move(struct dpu *dpu, u16 from, u16 to)
+static int dpu_rule_move(struct dpu *dpu, u16 from, u16 to)
 {
 	struct dpu_rule *r = &dpu->rules[from];
 	u64 packets, bytes;
+	int err;
 
-	dpu_table_write(dpu, to, r->key, r->mask, r->action);
-	dpu_table_counts(dpu, from, &packets, &bytes);
-	dpu_table_clear(dpu, from);
+	err = dpu_table_write(dpu, to, r) ?:
+	      dpu_table_counts(dpu, from, &packets, &bytes) ?:
+	      dpu_table_clear(dpu, from);
+	if (err)
+		return err;
 	r->carried_packets += packets;
 	r->carried_bytes += bytes;
 	dpu->rules[to] = *r;
 	r->used = false;
+	return 0;
 }
 
 static struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
@@ -656,7 +747,7 @@ static struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
  */
 static int dpu_rule_place(struct dpu *dpu, u32 prio)
 {
-	int first = 0, last = dpu->entries - 1, i, j;
+	int first = 0, last = dpu->entries - 1, i, j, err;
 
 	for (i = 0; i < dpu->entries; i++) {
 		struct dpu_rule *r = &dpu->rules[i];
@@ -671,15 +762,21 @@ static int dpu_rule_place(struct dpu *dpu, u32 prio)
 			return i;
 	for (j = last + 1; j < dpu->entries; j++) {
 		if (!dpu->rules[j].used) {
-			for (i = j; i > last + 1; i--)
-				dpu_rule_move(dpu, i - 1, i);
+			for (i = j; i > last + 1; i--) {
+				err = dpu_rule_move(dpu, i - 1, i);
+				if (err)
+					return err;
+			}
 			return last + 1;
 		}
 	}
 	for (j = first - 1; j >= 0; j--) {
 		if (!dpu->rules[j].used) {
-			for (i = j; i < first - 1; i++)
-				dpu_rule_move(dpu, i + 1, i);
+			for (i = j; i < first - 1; i++) {
+				err = dpu_rule_move(dpu, i + 1, i);
+				if (err)
+					return err;
+			}
 			return first - 1;
 		}
 	}
@@ -703,22 +800,22 @@ static int dpu_flower_replace(struct dpu_port *port, struct flow_cls_offload *f)
 	err = dpu_flower_key(port, rule, new.key, new.mask, extack);
 	if (err)
 		return err;
-	err = dpu_flower_action(port, rule, &new.action, extack);
+	err = dpu_flower_action(port, rule, &new, extack);
 	if (err)
 		return err;
 
 	mutex_lock(&dpu->table_lock);
 	if (!dpu_rule_find(dpu, f->cookie, &index)) {
 		err = dpu_rule_place(dpu, f->common.prio);
-		if (err < 0) {
+		if (err == -ENOSPC)
 			NL_SET_ERR_MSG_MOD(extack, "the eSwitch's flow table has no room for the rule");
+		if (err < 0)
 			goto out;
-		}
 		index = err;
 	}
-	dpu->rules[index] = new;
-	dpu_table_write(dpu, index, new.key, new.mask, new.action);
-	err = 0;
+	err = dpu_table_write(dpu, index, &new);
+	if (!err)
+		dpu->rules[index] = new;
 out:
 	mutex_unlock(&dpu->table_lock);
 	return err;
@@ -727,16 +824,17 @@ out:
 static int dpu_flower_destroy(struct dpu *dpu, struct flow_cls_offload *f)
 {
 	struct dpu_rule *r;
+	int err = -ENOENT;
 	u16 index;
 
 	mutex_lock(&dpu->table_lock);
 	r = dpu_rule_find(dpu, f->cookie, &index);
-	if (r) {
-		dpu_table_clear(dpu, index);
+	if (r)
+		err = dpu_table_clear(dpu, index);
+	if (!err)
 		r->used = false;
-	}
 	mutex_unlock(&dpu->table_lock);
-	return r ? 0 : -ENOENT;
+	return err;
 }
 
 static int dpu_flower_stats(struct dpu *dpu, struct flow_cls_offload *f)
@@ -744,14 +842,15 @@ static int dpu_flower_stats(struct dpu *dpu, struct flow_cls_offload *f)
 	struct dpu_rule *r;
 	u64 packets, bytes;
 	u16 index;
+	int err;
 
 	mutex_lock(&dpu->table_lock);
 	r = dpu_rule_find(dpu, f->cookie, &index);
-	if (!r) {
+	err = r ? dpu_table_counts(dpu, index, &packets, &bytes) : -ENOENT;
+	if (err) {
 		mutex_unlock(&dpu->table_lock);
-		return -ENOENT;
+		return err;
 	}
-	dpu_table_counts(dpu, index, &packets, &bytes);
 	packets += r->carried_packets;
 	bytes += r->carried_bytes;
 	if (packets != r->reported_packets)
@@ -810,7 +909,11 @@ static const struct net_device_ops dpu_netdev_ops = {
 	.ndo_validate_addr = eth_validate_addr,
 };
 
-static int dpu_ring_init(struct dpu *dpu, struct dpu_ring *r, u16 index)
+/* Queue `index`'s ring, its interrupt its vector of the same number if
+ * `irq`.
+ */
+static int dpu_ring_init(struct dpu *dpu, struct dpu_ring *r, u16 index,
+			 bool irq)
 {
 	struct virtio_pci_modern_device *mdev = &dpu->mdev;
 	size_t avail, used;
@@ -845,6 +948,11 @@ static int dpu_ring_init(struct dpu *dpu, struct dpu_ring *r, u16 index)
 		return -EINVAL;
 	vp_modern_queue_address(mdev, index, r->dma, r->dma + avail,
 				r->dma + used);
+	if (!irq) {
+		vp_modern_queue_vector(mdev, index, VIRTIO_MSI_NO_VECTOR);
+		vp_modern_set_queue_enable(mdev, index, true);
+		return 0;
+	}
 	if (vp_modern_queue_vector(mdev, index, index) != index)
 		return -EBUSY;
 
@@ -918,10 +1026,10 @@ static int dpu_cpu_port_init(struct dpu *dpu)
 	napi_enable(&dpu->napi);
 	dpu->napi_added = true;
 
-	err = dpu_ring_init(dpu, &dpu->rx, DPU_RXQ);
+	err = dpu_ring_init(dpu, &dpu->rx, DPU_RXQ, true);
 	if (err)
 		return err;
-	err = dpu_ring_init(dpu, &dpu->tx, DPU_TXQ);
+	err = dpu_ring_init(dpu, &dpu->tx, DPU_TXQ, true);
 	if (err)
 		return err;
 	for (id = 0; id < dpu->rx.size; id++) {
@@ -986,6 +1094,10 @@ static void dpu_teardown(struct dpu *dpu)
 		napi_disable(&dpu->napi);
 		netif_napi_del(&dpu->napi);
 	}
+	dpu_ring_fini(&dpu->ctrl, DMA_TO_DEVICE);
+	if (dpu->ctrl_buf)
+		dma_free_coherent(&pdev->dev, sizeof(*dpu->ctrl_buf),
+				  dpu->ctrl_buf, dpu->ctrl_dma);
 	dpu_ring_fini(&dpu->tx, DMA_TO_DEVICE);
 	dpu_ring_fini(&dpu->rx, DMA_FROM_DEVICE);
 	for (v = 0; dpu->ports && v < dpu->nports; v++)
@@ -1050,7 +1162,7 @@ static int dpu_start(struct dpu *dpu)
 	if (!(vp_modern_get_status(mdev) & VIRTIO_CONFIG_S_FEATURES_OK))
 		return -ENODEV;
 	vp_modern_config_vector(mdev, VIRTIO_MSI_NO_VECTOR);
-	return vp_modern_get_num_queues(mdev) == 2 ? 0 : -ENODEV;
+	return vp_modern_get_num_queues(mdev) == 3 ? 0 : -ENODEV;
 }
 
 static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -1095,8 +1207,8 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		err = -ENOMEM;
 		goto err;
 	}
-	dpu->entries = FIELD_GET(DPU0_FLOW_TABLE__INFO__ENTRIES_bm,
-				 ioread32(dpu->regs + TABLE(INFO)));
+	dpu->entries = FIELD_GET(DPU0_ECPF_REGS__ENTRIES__ENTRIES_bm,
+				 ioread32(dpu->regs + REG(ENTRIES)));
 	dpu->rules = kcalloc(dpu->entries, sizeof(*dpu->rules), GFP_KERNEL);
 	dpu->nports = FIELD_GET(DPU0_ECPF_REGS__VPORTS__VPORTS_bm,
 				ioread32(dpu->regs + REG(VPORTS)));
@@ -1112,6 +1224,15 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	memcpy(dpu->switch_id.id, &switch_id, sizeof(switch_id));
 
 	err = dpu_cpu_port_init(dpu);
+	if (err)
+		goto err;
+	dpu->ctrl_buf = dma_alloc_coherent(&pdev->dev, sizeof(*dpu->ctrl_buf),
+					   &dpu->ctrl_dma, GFP_KERNEL);
+	if (!dpu->ctrl_buf) {
+		err = -ENOMEM;
+		goto err;
+	}
+	err = dpu_ring_init(dpu, &dpu->ctrl, DPU_CTRLQ, false);
 	if (err)
 		goto err;
 	for (v = 0; v < dpu->nports; v++) {
