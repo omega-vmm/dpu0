@@ -1,0 +1,45 @@
+//! The host's functions, a PF and its VFs, as their driver has them.
+
+use dpu0::Top;
+use pci_host::Wire;
+use pcie_sim::rc::Port;
+use pcie_sim::testing::vfs;
+use virtio_bindings::virtio_config::VIRTIO_F_SR_IOV;
+use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
+use virtio_pci::Virtio;
+use virtio_pci::driver::net::TXQ;
+use virtio_pci::suite::net::{self, FEATURES};
+
+/// The host's function `f`.
+fn function(f: u8) -> Port<Top> {
+    vfs::<Top>().swap_remove(0).function(f)
+}
+
+const fn virtio(new: fn() -> Port<Top>, features: u64) -> Virtio<Port<Top>> {
+    Virtio {
+        new,
+        id: VIRTIO_ID_NET as u16,
+        features,
+        sizes: &[128; 2],
+        nop_queue: TXQ,
+        nop: net::nop,
+        drain: |p| drop(p.sent()),
+    }
+}
+
+/// A PF with VFs offers `VIRTIO_F_SR_IOV`.
+const PF_FEATURES: u64 = FEATURES | 1 << VIRTIO_F_SR_IOV;
+
+mod host_pf {
+    use super::*;
+
+    const VIRTIO: Virtio<Port<Top>> = virtio(|| function(0), PF_FEATURES);
+    virtio_pci::virtio_conformance!(VIRTIO);
+}
+
+mod host_vf {
+    use super::*;
+
+    const VIRTIO: Virtio<Port<Top>> = virtio(|| function(2), FEATURES);
+    virtio_pci::virtio_conformance!(VIRTIO);
+}

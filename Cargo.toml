@@ -11,6 +11,8 @@ pcie-sim.workspace = true
 [dev-dependencies]
 chip-server = { workspace = true, features = ["testing"] }
 pci-host.workspace = true
+virtio-bindings.workspace = true
+virtio-pci.workspace = true
 
 [build-dependencies]
 chip-build.workspace = true

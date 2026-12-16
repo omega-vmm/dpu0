@@ -1,13 +1,13 @@
+`include "virtio_pci.rdl"
+// The eSwitch manager's registers: the virtio PCI transport's, for its
+// queues.
 addrmap dpu0_ecpf_regs {
     default regwidth = 32;
     default accesswidth = 32;
+    default sw = r;
+    default hw = na;
 
-    reg {
-        desc = "Identifies the eSwitch manager: ASCII \"ECPF\".";
-        field { sw = r; hw = na; } value[31:0] = 0x45435046;
-    } ID @ 0x00;
-
-    reg {
-        field { sw = rw; hw = na; } value[31:0] = 0;
-    } SCRATCH @ 0x04;
+    external virtio_common_cfg COMMON @ 0x00;
+    virtio_notify NOTIFY @ 0x40;
+    virtio_isr ISR @ 0x44;
 };

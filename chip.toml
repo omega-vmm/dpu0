@@ -1,13 +1,22 @@
+ip = ["spram", "virtio_pci"]
+ethernet = true
 e2e = "dpu host"
 
+# The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [pcie]
-vendor-id = 0x1234
-device-id = 0x0d00
+vendor-id = 0x1af4
+device-id = 0x1041
 revision-id = 0x01
 class-code = 0x020000
-bar0 = 0x1000
+subsystem-vendor-id = 0x1234
+subsystem-id = 0x0d00
+bar0 = 0x2000
+msix = { vectors = 3, table-offset = 0x1000 }
+sriov = { total-vfs = 2, vf-device-id = 0x1041 }
 
-# The eSwitch manager, on the DPU's own side.
+# The eSwitch manager, on the DPU's own side: a queue pair for each vport,
+# the uplink then the host's functions, through which its driver represents
+# them. Its queues are on the virtio PCI transport; it is no virtio device.
 [link.ecpf]
 e2e = "dpu ecpf"
 
@@ -16,4 +25,6 @@ vendor-id = 0x1234
 device-id = 0x0d01
 revision-id = 0x01
 class-code = 0x020000
-bar0 = 0x1000
+bar0 = 0x2000
+# Configuration changes, then a vector for each queue.
+msix = { vectors = 9, table-offset = 0x1000 }

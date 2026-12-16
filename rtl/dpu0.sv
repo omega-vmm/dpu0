@@ -1,96 +1,126 @@
 `include "pcie_core.svh"
 
-// dpu0: a DPU. The host's function is link 0's; the eSwitch manager is
-// link ecpf's, on the DPU's own side. What each link keeps resets with it.
+// dpu0: a DPU. The host's link has virtio-net functions, the PF and its
+// VFs; the DPU's own link, ecpf, has the eSwitch manager, one function with
+// a queue pair for each vport of the eSwitch (dpu0_esw), through which the
+// DPU's OS represents it. What each link keeps resets with it.
 module dpu0 #(
     parameter int BAR0_W      = dpu0_pcie_pkg::BAR0_W,
-    parameter int ECPF_BAR0_W = dpu0_pcie_pkg::ECPF_BAR0_W
+    parameter int ECPF_BAR0_W = dpu0_pcie_pkg::ECPF_BAR0_W,
+    parameter int DATA_W      = 512
 ) (
-    input logic clk,
-    input logic rst_n,
-    input logic ecpf_rst_n,
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic       ecpf_rst_n,
+    input  logic [7:0] fn_active,
+    input  logic [7:0] ecpf_fn_active,
+    output logic       busy,
     `PCIE_BAR0,
-    `PCIE_BAR0_OF(ecpf_, ECPF_BAR0_W)
+    `PCIE_DMA,
+    `PCIE_MSIX,
+    `PCIE_CFG_EXT,
+    `PCIE_BAR0_OF(ecpf_, ECPF_BAR0_W),
+    `PCIE_DMA_OF(ecpf_),
+    `PCIE_MSIX_OF(ecpf_),
+    `PCIE_CFG_EXT_OF(ecpf_),
+    `PCIE_ETH
 );
 
-  localparam int REGS_W      = dpu0_regs_pkg::DPU0_REGS_MIN_ADDR_WIDTH;
-  localparam int ECPF_REGS_W = dpu0_ecpf_regs_pkg::DPU0_ECPF_REGS_MIN_ADDR_WIDTH;
+  import dpu0_pcie_pkg::*;
 
-  logic              awvalid, awready, wvalid, wready, bvalid, bready;
-  logic              arvalid, arready, rvalid, rready;
-  logic [REGS_W-1:0] awaddr, araddr;
-  logic [31:0]       wdata, rdata;
-  logic [3:0]        wstrb;
-  logic [1:0]        bresp, rresp;
+  // The uplink is vport 0, the host's function f vport 1 + f.
+  localparam int HOST_NF = 1 + TOTAL_VFS;
+  localparam int VPORTS  = 1 + HOST_NF;
 
-  axil_demux #(
-      .ADDR_W (BAR0_W + 3),
-      .SLAVE_W(REGS_W)
-  ) u_demux (
-      .clk, .rst_n,
-      .s_axil_awvalid, .s_axil_awready, .s_axil_awaddr, .s_axil_wvalid, .s_axil_wready,
-      .s_axil_wdata, .s_axil_wstrb, .s_axil_bvalid, .s_axil_bready, .s_axil_bresp,
-      .s_axil_arvalid, .s_axil_arready, .s_axil_araddr, .s_axil_rvalid, .s_axil_rready,
-      .s_axil_rdata, .s_axil_rresp,
-      .m_axil_awvalid(awvalid), .m_axil_awready(awready), .m_axil_awaddr(awaddr),
-      .m_axil_wvalid (wvalid),  .m_axil_wready (wready),  .m_axil_wdata (wdata),
-      .m_axil_wstrb  (wstrb),   .m_axil_bvalid (bvalid),  .m_axil_bready(bready),
-      .m_axil_bresp  (bresp),   .m_axil_arvalid(arvalid), .m_axil_arready(arready),
-      .m_axil_araddr (araddr),  .m_axil_rvalid (rvalid),  .m_axil_rready(rready),
-      .m_axil_rdata  (rdata),   .m_axil_rresp  (rresp)
-  );
+`define DPU0_LINK(p) \
+    .rst_n(p``rst_n), .fn_active(p``fn_active), .s_axil_awvalid(p``s_axil_awvalid), \
+    .s_axil_awready(p``s_axil_awready), .s_axil_awaddr(p``s_axil_awaddr), \
+    .s_axil_wvalid(p``s_axil_wvalid), .s_axil_wready(p``s_axil_wready), \
+    .s_axil_wdata(p``s_axil_wdata), .s_axil_wstrb(p``s_axil_wstrb), \
+    .s_axil_bvalid(p``s_axil_bvalid), .s_axil_bready(p``s_axil_bready), \
+    .s_axil_bresp(p``s_axil_bresp), .s_axil_arvalid(p``s_axil_arvalid), \
+    .s_axil_arready(p``s_axil_arready), .s_axil_araddr(p``s_axil_araddr), \
+    .s_axil_rvalid(p``s_axil_rvalid), .s_axil_rready(p``s_axil_rready), \
+    .s_axil_rdata(p``s_axil_rdata), .s_axil_rresp(p``s_axil_rresp), \
+    .m_axi_awvalid(p``m_axi_awvalid), .m_axi_awready(p``m_axi_awready), \
+    .m_axi_awid(p``m_axi_awid), .m_axi_awaddr(p``m_axi_awaddr), .m_axi_awlen(p``m_axi_awlen), \
+    .m_axi_awsize(p``m_axi_awsize), .m_axi_awburst(p``m_axi_awburst), \
+    .m_axi_awuser(p``m_axi_awuser), .m_axi_wvalid(p``m_axi_wvalid), \
+    .m_axi_wready(p``m_axi_wready), .m_axi_wdata(p``m_axi_wdata), \
+    .m_axi_wstrb(p``m_axi_wstrb), .m_axi_wlast(p``m_axi_wlast), \
+    .m_axi_bvalid(p``m_axi_bvalid), .m_axi_bready(p``m_axi_bready), .m_axi_bid(p``m_axi_bid), \
+    .m_axi_bresp(p``m_axi_bresp), .m_axi_arvalid(p``m_axi_arvalid), \
+    .m_axi_arready(p``m_axi_arready), .m_axi_arid(p``m_axi_arid), \
+    .m_axi_araddr(p``m_axi_araddr), .m_axi_arlen(p``m_axi_arlen), \
+    .m_axi_arsize(p``m_axi_arsize), .m_axi_arburst(p``m_axi_arburst), \
+    .m_axi_aruser(p``m_axi_aruser), .m_axi_rvalid(p``m_axi_rvalid), \
+    .m_axi_rready(p``m_axi_rready), .m_axi_rid(p``m_axi_rid), .m_axi_rdata(p``m_axi_rdata), \
+    .m_axi_rresp(p``m_axi_rresp), .m_axi_rlast(p``m_axi_rlast), .irq_valid(p``irq_valid), \
+    .irq_fn(p``irq_fn), .irq_vector(p``irq_vector), \
+    .cfg_ext_read_received(p``cfg_ext_read_received), \
+    .cfg_ext_write_received(p``cfg_ext_write_received), \
+    .cfg_ext_register_number(p``cfg_ext_register_number), \
+    .cfg_ext_function_number(p``cfg_ext_function_number), \
+    .cfg_ext_write_data(p``cfg_ext_write_data), \
+    .cfg_ext_write_byte_enable(p``cfg_ext_write_byte_enable), \
+    .cfg_ext_read_data(p``cfg_ext_read_data), \
+    .cfg_ext_read_data_valid(p``cfg_ext_read_data_valid)
 
-  dpu0_regs u_regs (
+  // The frames of the host's functions, host_*, and of the representors'
+  // queue pairs, rep_*, each its vport's.
+  logic        host_rx_valid, host_rx_last, host_tx_valid, host_tx_last, host_tx_ready;
+  logic        rep_rx_valid, rep_rx_last, rep_tx_valid, rep_tx_last, rep_tx_ready;
+  logic [2:0]  host_rx_bytes, host_rx_fn, host_tx_bytes, host_tx_fn;
+  logic [2:0]  rep_rx_bytes, rep_rx_vport, rep_tx_bytes, rep_tx_vport;
+  logic [31:0] host_rx_data, host_tx_data, rep_rx_data, rep_tx_data;
+  logic        host_busy, rep_busy;
+
+  dpu0_fns #(
+      .ECPF     (1'b0),
+      .NF       (HOST_NF),
+      .NQ       (2),
+      .BAR0_W   (BAR0_W),
+      .CAPS_DW  (CAPS_DW),
+      .CAPS_DWS (CAPS_DWS),
+      .WINDOW_DW(WINDOW_DW),
+      .CAPS     (CAPS),
+      .VECTORS  (MSIX_VECTORS),
+      .DATA_W   (DATA_W)
+  ) u_host (
       .clk,
-      .rst           (!rst_n),
-      .s_axil_awready(awready), .s_axil_awvalid(awvalid), .s_axil_awaddr(awaddr),
-      .s_axil_awprot (3'b000),  .s_axil_wready (wready),  .s_axil_wvalid(wvalid),
-      .s_axil_wdata  (wdata),   .s_axil_wstrb  (wstrb),   .s_axil_bready(bready),
-      .s_axil_bvalid (bvalid),  .s_axil_bresp  (bresp),   .s_axil_arready(arready),
-      .s_axil_arvalid(arvalid), .s_axil_araddr (araddr),  .s_axil_arprot(3'b000),
-      .s_axil_rready (rready),  .s_axil_rvalid (rvalid),  .s_axil_rdata (rdata),
-      .s_axil_rresp  (rresp)
+      `DPU0_LINK(),
+      .eth_rx_valid(host_rx_valid), .eth_rx_last(host_rx_last), .eth_rx_bytes(host_rx_bytes),
+      .eth_rx_data (host_rx_data),  .eth_rx_pair(host_rx_fn),
+      .eth_tx_valid(host_tx_valid), .eth_tx_last(host_tx_last), .eth_tx_bytes(host_tx_bytes),
+      .eth_tx_data (host_tx_data),  .eth_tx_pair(host_tx_fn),  .eth_tx_ready(host_tx_ready),
+      .busy        (host_busy)
   );
 
-  logic                   e_awvalid, e_awready, e_wvalid, e_wready, e_bvalid, e_bready;
-  logic                   e_arvalid, e_arready, e_rvalid, e_rready;
-  logic [ECPF_REGS_W-1:0] e_awaddr, e_araddr;
-  logic [31:0]            e_wdata, e_rdata;
-  logic [3:0]             e_wstrb;
-  logic [1:0]             e_bresp, e_rresp;
-
-  axil_demux #(
-      .ADDR_W (ECPF_BAR0_W + 3),
-      .SLAVE_W(ECPF_REGS_W)
-  ) u_ecpf_demux (
-      .clk, .rst_n(ecpf_rst_n),
-      .s_axil_awvalid(ecpf_s_axil_awvalid), .s_axil_awready(ecpf_s_axil_awready),
-      .s_axil_awaddr (ecpf_s_axil_awaddr),  .s_axil_wvalid (ecpf_s_axil_wvalid),
-      .s_axil_wready (ecpf_s_axil_wready),  .s_axil_wdata  (ecpf_s_axil_wdata),
-      .s_axil_wstrb  (ecpf_s_axil_wstrb),   .s_axil_bvalid (ecpf_s_axil_bvalid),
-      .s_axil_bready (ecpf_s_axil_bready),  .s_axil_bresp  (ecpf_s_axil_bresp),
-      .s_axil_arvalid(ecpf_s_axil_arvalid), .s_axil_arready(ecpf_s_axil_arready),
-      .s_axil_araddr (ecpf_s_axil_araddr),  .s_axil_rvalid (ecpf_s_axil_rvalid),
-      .s_axil_rready (ecpf_s_axil_rready),  .s_axil_rdata  (ecpf_s_axil_rdata),
-      .s_axil_rresp  (ecpf_s_axil_rresp),
-      .m_axil_awvalid(e_awvalid), .m_axil_awready(e_awready), .m_axil_awaddr(e_awaddr),
-      .m_axil_wvalid (e_wvalid),  .m_axil_wready (e_wready),  .m_axil_wdata (e_wdata),
-      .m_axil_wstrb  (e_wstrb),   .m_axil_bvalid (e_bvalid),  .m_axil_bready(e_bready),
-      .m_axil_bresp  (e_bresp),   .m_axil_arvalid(e_arvalid), .m_axil_arready(e_arready),
-      .m_axil_araddr (e_araddr),  .m_axil_rvalid (e_rvalid),  .m_axil_rready(e_rready),
-      .m_axil_rdata  (e_rdata),   .m_axil_rresp  (e_rresp)
-  );
-
-  dpu0_ecpf_regs u_ecpf_regs (
+  dpu0_fns #(
+      .ECPF     (1'b1),
+      .NF       (1),
+      .NQ       (2 * VPORTS),
+      .BAR0_W   (ECPF_BAR0_W),
+      .CAPS_DW  (ECPF_CAPS_DW),
+      .CAPS_DWS (ECPF_CAPS_DWS),
+      .WINDOW_DW(ECPF_WINDOW_DW),
+      .CAPS     (ECPF_CAPS),
+      .VECTORS  (ECPF_MSIX_VECTORS),
+      .DATA_W   (DATA_W)
+  ) u_ecpf (
       .clk,
-      .rst           (!ecpf_rst_n),
-      .s_axil_awready(e_awready), .s_axil_awvalid(e_awvalid), .s_axil_awaddr(e_awaddr),
-      .s_axil_awprot (3'b000),    .s_axil_wready (e_wready),  .s_axil_wvalid(e_wvalid),
-      .s_axil_wdata  (e_wdata),   .s_axil_wstrb  (e_wstrb),   .s_axil_bready(e_bready),
-      .s_axil_bvalid (e_bvalid),  .s_axil_bresp  (e_bresp),   .s_axil_arready(e_arready),
-      .s_axil_arvalid(e_arvalid), .s_axil_araddr (e_araddr),  .s_axil_arprot(3'b000),
-      .s_axil_rready (e_rready),  .s_axil_rvalid (e_rvalid),  .s_axil_rdata (e_rdata),
-      .s_axil_rresp  (e_rresp)
+      `DPU0_LINK(ecpf_),
+      .eth_rx_valid(rep_rx_valid), .eth_rx_last(rep_rx_last), .eth_rx_bytes(rep_rx_bytes),
+      .eth_rx_data (rep_rx_data),  .eth_rx_pair(rep_rx_vport),
+      .eth_tx_valid(rep_tx_valid), .eth_tx_last(rep_tx_last), .eth_tx_bytes(rep_tx_bytes),
+      .eth_tx_data (rep_tx_data),  .eth_tx_pair(rep_tx_vport),  .eth_tx_ready(rep_tx_ready),
+      .busy        (rep_busy)
   );
+
+  logic esw_busy;
+
+  dpu0_esw u_esw (.*, .busy(esw_busy));
+
+  assign busy = host_busy || rep_busy || esw_busy;
 
 endmodule
