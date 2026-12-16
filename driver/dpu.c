@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
  * dpu0's eSwitch manager. Its eSwitch is in switchdev mode: each vport has
- * a representor, a netdev on the manager's queue pair of the same number,
- * and a devlink port of its flavour. Vport 0 is the uplink, p0; vport 1 is
- * the host's PF and 2 + n its VF n, on external controller 1: c1pf0 and
- * c1pf0vfN, as a BlueField's.
+ * a representor, a netdev, and a devlink port of its flavour. Vport 0 is
+ * the uplink, p0; vport 1 is the host's PF and 2 + n its VF n, on external
+ * controller 1: c1pf0 and c1pf0vfN, as a BlueField's.
+ *
+ * The representors share the manager's queue pair, the eSwitch's CPU port,
+ * each frame on it behind a tag naming a vport (dpu0_pkg): a frame received
+ * is a packet-in from that vport, up its representor, and a frame sent a
+ * packet-out to it.
  *
  * The queues are on the virtio PCI transport, whose registers vp_modern
  * drives, as split virtqueues (virtio 1.4, 2.7) of frames behind a struct
@@ -41,15 +45,20 @@
 
 #define DRV_NAME "dpu"
 
-#define DPU_MAX_VPORTS 8
+#define DPU_RXQ 0
+#define DPU_TXQ 1
 #define DPU_HDR_LEN sizeof(struct virtio_net_hdr_mrg_rxbuf)
-#define DPU_RX_BUF (DPU_HDR_LEN + VLAN_ETH_FRAME_LEN)
+/* The CPU port's tag: the vport, le16, then two zero bytes. */
+#define DPU_TAG_LEN 4
+#define DPU_HEAD (DPU_HDR_LEN + DPU_TAG_LEN)
+#define DPU_RX_BUF (DPU_HEAD + VLAN_ETH_FRAME_LEN)
 /* The host's functions' controller, as the DPU's own is 0. */
 #define DPU_HOST_CONTROLLER 1
 
 #define DESC_F_WRITE 2
 
-#define TABLE(field) offsetof(dpu0_ecpf_regs_t, TABLE.field)
+#define REG(field) offsetof(dpu0_ecpf_regs_t, field)
+#define TABLE(field) REG(TABLE.field)
 
 /* A frame's key, as the eSwitch parses it (dpu0_pkg). */
 #define KEY_LEN 32
@@ -98,10 +107,10 @@ struct dpu_buf {
 	u32 len;
 };
 
-struct dpu_port;
+struct dpu;
 
 struct dpu_ring {
-	struct dpu_port *port;
+	struct dpu *dpu;
 	u16 index;
 	u16 size;
 	struct dpu_desc *desc;
@@ -125,15 +134,11 @@ struct dpu_port {
 	struct dpu *dpu;
 	struct net_device *ndev;
 	u16 vport;
-	struct napi_struct napi;
-	struct dpu_ring rx;
-	struct dpu_ring tx;
 	struct devlink_port dl_port;
 	bool dl_registered;
 	bool nd_registered;
 };
 
-/* A flow table entry's tc rule, and its counters as last reported. */
 /* A rule in the table, as written there, to move it to another entry. Its
  * counts are those of its entry, the counts of entries it was moved from,
  * carried, and what of them tc has been told, reported.
@@ -157,8 +162,14 @@ struct dpu {
 	struct virtio_pci_modern_device mdev;
 	void __iomem *regs;
 	struct netdev_phys_item_id switch_id;
+	/* The CPU port's queue pair, polled on napi_dev's NAPI. */
+	struct net_device napi_dev;
+	struct napi_struct napi;
+	bool napi_added;
+	struct dpu_ring rx;
+	struct dpu_ring tx;
 	u16 nports;
-	struct dpu_port *ports[DPU_MAX_VPORTS];
+	struct dpu_port **ports;
 	/* The flow table's entries, under table_lock. */
 	struct mutex table_lock;
 	u16 entries;
@@ -167,7 +178,7 @@ struct dpu {
 
 static struct device *dpu_dev(struct dpu_ring *r)
 {
-	return &r->port->dpu->pdev->dev;
+	return &r->dpu->pdev->dev;
 }
 
 static void dpu_ring_post(struct dpu_ring *r, u16 id, dma_addr_t addr,
@@ -215,7 +226,7 @@ static int dpu_rx_fill(struct dpu_ring *r, u16 id)
 	struct sk_buff *skb;
 	dma_addr_t dma;
 
-	skb = netdev_alloc_skb_ip_align(r->port->ndev, DPU_RX_BUF);
+	skb = netdev_alloc_skb_ip_align(&r->dpu->napi_dev, DPU_RX_BUF);
 	if (!skb)
 		return -ENOMEM;
 	dma = dma_map_single(dpu_dev(r), skb->data, DPU_RX_BUF,
@@ -231,50 +242,83 @@ static int dpu_rx_fill(struct dpu_ring *r, u16 id)
 	return 0;
 }
 
-static int dpu_rx(struct dpu_port *port, int budget)
+/* The representor a packet-in of `len` bytes in `b` is for, if any. */
+static struct dpu_port *dpu_rx_port(struct dpu_ring *r, struct dpu_buf *b,
+				    u32 len)
 {
-	struct dpu_ring *r = &port->rx;
-	struct net_device *ndev = port->ndev;
+	struct dpu *dpu = r->dpu;
+	u16 vport;
+
+	if (len < DPU_HEAD + ETH_HLEN || len > DPU_RX_BUF)
+		return NULL;
+	dma_sync_single_for_cpu(dpu_dev(r), b->dma, len, DMA_FROM_DEVICE);
+	vport = get_unaligned_le16(b->skb->data + DPU_HDR_LEN);
+	return vport < dpu->nports ? dpu->ports[vport] : NULL;
+}
+
+static int dpu_rx(struct dpu *dpu, int budget)
+{
+	struct dpu_ring *r = &dpu->rx;
 	int done = 0;
 	u32 len;
 	u16 id;
 
 	while (done < budget && dpu_ring_used(r, &id, &len)) {
 		struct dpu_buf *b = &r->bufs[id];
-		struct sk_buff *skb;
-		dma_addr_t dma;
+		struct sk_buff *skb = b->skb;
+		dma_addr_t dma = b->dma;
+		struct dpu_port *port;
 
 		done++;
 		if (id == r->size)
 			continue;
-		skb = b->skb;
-		dma = b->dma;
-		if (dpu_rx_fill(r, id)) {
-			/* The frame's buffer takes the place of a new one. */
+		port = dpu_rx_port(r, b, len);
+		/* A frame not taken leaves its buffer to be posted again. */
+		if (!port || !netif_running(port->ndev) || dpu_rx_fill(r, id)) {
+			if (port)
+				port->ndev->stats.rx_dropped++;
+			dma_sync_single_for_device(dpu_dev(r), dma, DPU_RX_BUF,
+						   DMA_FROM_DEVICE);
 			dpu_ring_post(r, id, dma, DPU_RX_BUF, true);
-			ndev->stats.rx_dropped++;
 			continue;
 		}
-		dma_unmap_single(dpu_dev(r), dma, DPU_RX_BUF, DMA_FROM_DEVICE);
-		if (len < DPU_HDR_LEN + ETH_HLEN || len > DPU_RX_BUF) {
-			ndev->stats.rx_length_errors++;
-			dev_kfree_skb_any(skb);
-			continue;
-		}
+		dma_unmap_single_attrs(dpu_dev(r), dma, DPU_RX_BUF,
+				       DMA_FROM_DEVICE, DMA_ATTR_SKIP_CPU_SYNC);
 		skb_put(skb, len);
-		skb_pull(skb, DPU_HDR_LEN);
-		skb->protocol = eth_type_trans(skb, ndev);
-		dev_sw_netstats_rx_add(ndev, skb->len);
-		napi_gro_receive(&port->napi, skb);
+		skb_pull(skb, DPU_HEAD);
+		skb->protocol = eth_type_trans(skb, port->ndev);
+		dev_sw_netstats_rx_add(port->ndev, skb->len);
+		napi_gro_receive(&dpu->napi, skb);
 	}
 	if (done)
 		dpu_ring_kick(r);
 	return done;
 }
 
-static void dpu_tx_clean(struct dpu_port *port)
+/* Each running representor's queue, which a full transmit ring stops. */
+static void dpu_wake_queues(struct dpu *dpu)
 {
-	struct dpu_ring *r = &port->tx;
+	u16 v;
+
+	for (v = 0; v < dpu->nports; v++) {
+		struct net_device *ndev = dpu->ports[v]->ndev;
+
+		if (netif_running(ndev) && netif_queue_stopped(ndev))
+			netif_wake_queue(ndev);
+	}
+}
+
+static void dpu_stop_queues(struct dpu *dpu)
+{
+	u16 v;
+
+	for (v = 0; v < dpu->nports; v++)
+		netif_stop_queue(dpu->ports[v]->ndev);
+}
+
+static void dpu_tx_clean(struct dpu *dpu)
+{
+	struct dpu_ring *r = &dpu->tx;
 	u32 len;
 	u16 id;
 
@@ -285,23 +329,23 @@ static void dpu_tx_clean(struct dpu_port *port)
 		if (id == r->size || !b->skb)
 			continue;
 		dma_unmap_single(dpu_dev(r), b->dma, b->len, DMA_TO_DEVICE);
-		dev_sw_netstats_tx_add(port->ndev, 1, b->len - DPU_HDR_LEN);
+		dev_sw_netstats_tx_add(b->skb->dev, 1, b->len - DPU_HEAD);
 		napi_consume_skb(b->skb, 1);
 		b->skb = NULL;
 		r->free[r->nfree++] = id;
 	}
-	if (r->nfree && netif_queue_stopped(port->ndev))
-		netif_wake_queue(port->ndev);
+	if (r->nfree)
+		dpu_wake_queues(dpu);
 	spin_unlock(&r->lock);
 }
 
 static int dpu_poll(struct napi_struct *napi, int budget)
 {
-	struct dpu_port *port = container_of(napi, struct dpu_port, napi);
+	struct dpu *dpu = container_of(napi, struct dpu, napi);
 	int done;
 
-	dpu_tx_clean(port);
-	done = dpu_rx(port, budget);
+	dpu_tx_clean(dpu);
+	done = dpu_rx(dpu, budget);
 	if (done < budget)
 		napi_complete_done(napi, done);
 	return done;
@@ -309,28 +353,36 @@ static int dpu_poll(struct napi_struct *napi, int budget)
 
 static irqreturn_t dpu_irq(int irq, void *data)
 {
-	struct dpu_port *port = data;
+	struct dpu *dpu = data;
 
-	napi_schedule(&port->napi);
+	napi_schedule(&dpu->napi);
 	return IRQ_HANDLED;
 }
 
+/* A packet-out of `skb` to the representor's vport. */
 static netdev_tx_t dpu_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
 	struct dpu_port *port = netdev_priv(ndev);
-	struct dpu_ring *r = &port->tx;
+	struct dpu_ring *r = &port->dpu->tx;
 	struct dpu_buf *b;
 	dma_addr_t dma;
 	u16 id;
 
-	if (skb_cow_head(skb, DPU_HDR_LEN) || skb_linearize(skb))
+	if (skb_cow_head(skb, DPU_HEAD) || skb_linearize(skb))
 		goto drop;
+	put_unaligned_le32(port->vport, skb_push(skb, DPU_TAG_LEN));
 	memset(skb_push(skb, DPU_HDR_LEN), 0, DPU_HDR_LEN);
 	dma = dma_map_single(dpu_dev(r), skb->data, skb->len, DMA_TO_DEVICE);
 	if (dma_mapping_error(dpu_dev(r), dma))
 		goto drop;
 
 	spin_lock(&r->lock);
+	/* Another representor's frame took the last descriptor. */
+	if (!r->nfree) {
+		spin_unlock(&r->lock);
+		dma_unmap_single(dpu_dev(r), dma, skb->len, DMA_TO_DEVICE);
+		goto drop;
+	}
 	id = r->free[--r->nfree];
 	b = &r->bufs[id];
 	b->skb = skb;
@@ -338,7 +390,7 @@ static netdev_tx_t dpu_xmit(struct sk_buff *skb, struct net_device *ndev)
 	b->len = skb->len;
 	dpu_ring_post(r, id, dma, skb->len, false);
 	if (!r->nfree)
-		netif_stop_queue(ndev);
+		dpu_stop_queues(port->dpu);
 	spin_unlock(&r->lock);
 	dpu_ring_kick(r);
 	return NETDEV_TX_OK;
@@ -352,20 +404,18 @@ drop:
 static int dpu_open(struct net_device *ndev)
 {
 	struct dpu_port *port = netdev_priv(ndev);
+	struct dpu_ring *r = &port->dpu->tx;
 
-	napi_enable(&port->napi);
-	netif_start_queue(ndev);
-	/* What came while the representor was down. */
-	napi_schedule(&port->napi);
+	spin_lock_bh(&r->lock);
+	if (r->nfree)
+		netif_start_queue(ndev);
+	spin_unlock_bh(&r->lock);
 	return 0;
 }
 
 static int dpu_stop(struct net_device *ndev)
 {
-	struct dpu_port *port = netdev_priv(ndev);
-
 	netif_stop_queue(ndev);
-	napi_disable(&port->napi);
 	return 0;
 }
 
@@ -760,15 +810,14 @@ static const struct net_device_ops dpu_netdev_ops = {
 	.ndo_validate_addr = eth_validate_addr,
 };
 
-static int dpu_ring_init(struct dpu_port *port, struct dpu_ring *r, u16 index)
+static int dpu_ring_init(struct dpu *dpu, struct dpu_ring *r, u16 index)
 {
-	struct dpu *dpu = port->dpu;
 	struct virtio_pci_modern_device *mdev = &dpu->mdev;
 	size_t avail, used;
 	int err;
 	u16 i;
 
-	r->port = port;
+	r->dpu = dpu;
 	r->index = index;
 	r->size = vp_modern_get_queue_size(mdev, index);
 	if (!r->size || !is_power_of_2(r->size))
@@ -802,7 +851,7 @@ static int dpu_ring_init(struct dpu_port *port, struct dpu_ring *r, u16 index)
 	snprintf(r->irq_name, sizeof(r->irq_name), "%s-q%u",
 		 pci_name(dpu->pdev), index);
 	err = request_irq(pci_irq_vector(dpu->pdev, index), dpu_irq, 0,
-			  r->irq_name, port);
+			  r->irq_name, dpu);
 	if (err)
 		return err;
 	r->irq = true;
@@ -812,14 +861,13 @@ static int dpu_ring_init(struct dpu_port *port, struct dpu_ring *r, u16 index)
 
 static void dpu_ring_fini(struct dpu_ring *r, enum dma_data_direction dir)
 {
-	struct dpu *dpu;
+	struct dpu *dpu = r->dpu;
 	u16 i;
 
-	if (!r->port)
+	if (!dpu)
 		return;
-	dpu = r->port->dpu;
 	if (r->irq)
-		free_irq(pci_irq_vector(dpu->pdev, r->index), r->port);
+		free_irq(pci_irq_vector(dpu->pdev, r->index), dpu);
 	for (i = 0; r->bufs && i < r->size; i++) {
 		if (!r->bufs[i].skb)
 			continue;
@@ -840,8 +888,6 @@ static int dpu_port_init(struct dpu *dpu, u16 vport)
 {
 	struct net_device *ndev;
 	struct dpu_port *port;
-	u16 id;
-	int err;
 
 	ndev = alloc_etherdev(sizeof(*port));
 	if (!ndev)
@@ -858,16 +904,28 @@ static int dpu_port_init(struct dpu *dpu, u16 vport)
 	port->ndev = ndev;
 	port->vport = vport;
 	dpu->ports[vport] = port;
-	netif_napi_add(ndev, &port->napi, dpu_poll);
+	return 0;
+}
 
-	err = dpu_ring_init(port, &port->rx, 2 * vport);
+/* The CPU port's queue pair, its receive ring filled. */
+static int dpu_cpu_port_init(struct dpu *dpu)
+{
+	int err;
+	u16 id;
+
+	init_dummy_netdev(&dpu->napi_dev);
+	netif_napi_add(&dpu->napi_dev, &dpu->napi, dpu_poll);
+	napi_enable(&dpu->napi);
+	dpu->napi_added = true;
+
+	err = dpu_ring_init(dpu, &dpu->rx, DPU_RXQ);
 	if (err)
 		return err;
-	err = dpu_ring_init(port, &port->tx, 2 * vport + 1);
+	err = dpu_ring_init(dpu, &dpu->tx, DPU_TXQ);
 	if (err)
 		return err;
-	for (id = 0; id < port->rx.size; id++) {
-		err = dpu_rx_fill(&port->rx, id);
+	for (id = 0; id < dpu->rx.size; id++) {
+		err = dpu_rx_fill(&dpu->rx, id);
 		if (err)
 			return err;
 	}
@@ -914,7 +972,7 @@ static void dpu_teardown(struct dpu *dpu)
 	struct pci_dev *pdev = dpu->pdev;
 	u16 v;
 
-	for (v = 0; v < DPU_MAX_VPORTS; v++) {
+	for (v = 0; dpu->ports && v < dpu->nports; v++) {
 		struct dpu_port *port = dpu->ports[v];
 
 		if (port && port->nd_registered)
@@ -924,16 +982,16 @@ static void dpu_teardown(struct dpu *dpu)
 	}
 	if (dpu->mdev.common)
 		vp_modern_set_status(&dpu->mdev, 0);
-	for (v = 0; v < DPU_MAX_VPORTS; v++) {
-		struct dpu_port *port = dpu->ports[v];
-
-		if (!port)
-			continue;
-		dpu_ring_fini(&port->tx, DMA_TO_DEVICE);
-		dpu_ring_fini(&port->rx, DMA_FROM_DEVICE);
-		netif_napi_del(&port->napi);
-		free_netdev(port->ndev);
+	if (dpu->napi_added) {
+		napi_disable(&dpu->napi);
+		netif_napi_del(&dpu->napi);
 	}
+	dpu_ring_fini(&dpu->tx, DMA_TO_DEVICE);
+	dpu_ring_fini(&dpu->rx, DMA_FROM_DEVICE);
+	for (v = 0; dpu->ports && v < dpu->nports; v++)
+		if (dpu->ports[v])
+			free_netdev(dpu->ports[v]->ndev);
+	kfree(dpu->ports);
 	pci_free_irq_vectors(pdev);
 	kfree(dpu->rules);
 	if (dpu->regs)
@@ -977,7 +1035,6 @@ static int dpu_start(struct dpu *dpu)
 	struct virtio_pci_modern_device *mdev = &dpu->mdev;
 	const u64 features = BIT_ULL(VIRTIO_F_VERSION_1) |
 			     BIT_ULL(VIRTIO_F_ACCESS_PLATFORM);
-	u16 nq;
 
 	vp_modern_set_status(mdev, 0);
 	while (vp_modern_get_status(mdev))
@@ -993,12 +1050,7 @@ static int dpu_start(struct dpu *dpu)
 	if (!(vp_modern_get_status(mdev) & VIRTIO_CONFIG_S_FEATURES_OK))
 		return -ENODEV;
 	vp_modern_config_vector(mdev, VIRTIO_MSI_NO_VECTOR);
-
-	nq = vp_modern_get_num_queues(mdev);
-	if (nq < 2 || nq % 2 || nq / 2 > DPU_MAX_VPORTS)
-		return -ENODEV;
-	dpu->nports = nq / 2;
-	return 0;
+	return vp_modern_get_num_queues(mdev) == 2 ? 0 : -ENODEV;
 }
 
 static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -1033,12 +1085,11 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	err = dpu_start(dpu);
 	if (err)
 		goto err;
-	err = pci_alloc_irq_vectors(pdev, 2 * dpu->nports, 2 * dpu->nports,
-				    PCI_IRQ_MSIX);
+	err = pci_alloc_irq_vectors(pdev, 2, 2, PCI_IRQ_MSIX);
 	if (err < 0)
 		goto err;
 
-	/* The flow table, which the reset emptied. */
+	/* The eSwitch's registers; the reset emptied its flow table. */
 	dpu->regs = pci_iomap(pdev, 0, 0);
 	if (!dpu->regs) {
 		err = -ENOMEM;
@@ -1047,7 +1098,10 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dpu->entries = FIELD_GET(DPU0_FLOW_TABLE__INFO__ENTRIES_bm,
 				 ioread32(dpu->regs + TABLE(INFO)));
 	dpu->rules = kcalloc(dpu->entries, sizeof(*dpu->rules), GFP_KERNEL);
-	if (!dpu->rules) {
+	dpu->nports = FIELD_GET(DPU0_ECPF_REGS__VPORTS__VPORTS_bm,
+				ioread32(dpu->regs + REG(VPORTS)));
+	dpu->ports = kcalloc(dpu->nports, sizeof(*dpu->ports), GFP_KERNEL);
+	if (!dpu->rules || !dpu->ports) {
 		err = -ENOMEM;
 		goto err;
 	}
@@ -1057,6 +1111,9 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dpu->switch_id.id_len = sizeof(switch_id);
 	memcpy(dpu->switch_id.id, &switch_id, sizeof(switch_id));
 
+	err = dpu_cpu_port_init(dpu);
+	if (err)
+		goto err;
 	for (v = 0; v < dpu->nports; v++) {
 		err = dpu_port_init(dpu, v);
 		if (err)
@@ -1066,8 +1123,8 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 					 VIRTIO_CONFIG_S_DRIVER |
 					 VIRTIO_CONFIG_S_FEATURES_OK |
 					 VIRTIO_CONFIG_S_DRIVER_OK);
+	dpu_ring_kick(&dpu->rx);
 	for (v = 0; v < dpu->nports; v++) {
-		dpu_ring_kick(&dpu->ports[v]->rx);
 		err = dpu_port_register(dpu, dpu->ports[v]);
 		if (err)
 			goto err;

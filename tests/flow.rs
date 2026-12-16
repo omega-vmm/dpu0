@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Esw, HOST_FNS};
+use common::{Esw, VPORTS};
 use dpu0::ecpf::regs::*;
 use pci_host::{BAR0, Function};
 
@@ -86,10 +86,6 @@ impl Rule {
 }
 
 impl Esw {
-    fn reg(&mut self, at: u64) -> u32 {
-        self.ecpf.d.dev.mem_read(BAR0 + at, 0xf)
-    }
-
     fn set_reg(&mut self, at: u64, value: u32) {
         self.ecpf.d.dev.mem_write(BAR0 + at, 0xf, value);
     }
@@ -171,10 +167,10 @@ fn a_rule_forwards_the_host_to_the_uplink() {
         std::slice::from_ref(&hit),
         "on the wire"
     );
-    assert_eq!(esw.ecpf.recv_on(1), None, "not to the representor");
+    assert_eq!(esw.packet_in(), None, "not to the CPU port");
     let miss = frame(B, 0x88b5, &[2; 50]);
     assert!(esw.host[0].send(&miss).is_empty());
-    assert_eq!(esw.ecpf.recv_on(1), Some(miss), "a miss to the representor");
+    assert_eq!(esw.packet_in(), Some((1, miss)), "a miss to the CPU port");
 }
 
 #[test]
@@ -184,7 +180,7 @@ fn a_rule_forwards_the_uplink_to_a_host_vf() {
     let f = frame(B, 0x88b5, &[3; 1500]);
     esw.ecpf.arrive(&f);
     assert_eq!(esw.host[2].recv(), Some(f));
-    assert_eq!(esw.ecpf.recv_on(0), None);
+    assert_eq!(esw.packet_in(), None);
 }
 
 #[test]
@@ -204,7 +200,7 @@ fn a_rule_drops_and_counts() {
     for _ in 0..3 {
         assert!(esw.host[0].send(&f).is_empty());
     }
-    assert_eq!(esw.ecpf.recv_on(1), None);
+    assert_eq!(esw.packet_in(), None);
     assert_eq!(esw.counters(5), (3, 3 * f.len() as u64));
     assert_eq!(esw.counters(0), (0, 0), "another rule's");
 }
@@ -240,7 +236,7 @@ fn a_mask_matches_a_prefix() {
     assert_eq!(esw.host[1].recv(), Some(inside));
     let outside = udp([10, 1, 3, 99], 7);
     esw.ecpf.arrive(&outside);
-    assert_eq!(esw.ecpf.recv_on(0), Some(outside));
+    assert_eq!(esw.packet_in(), Some((0, outside)));
 }
 
 #[test]
@@ -253,7 +249,7 @@ fn ports_are_those_of_a_first_fragment_without_options() {
         (frame(A, 0x86dd, &[0; 60]), "no IPv4"),
     ] {
         assert!(esw.host[0].send(&f).is_empty());
-        assert_eq!(esw.ecpf.recv_on(1), Some(f), "{why} misses");
+        assert_eq!(esw.packet_in(), Some((1, f)), "{why} misses");
     }
 }
 
@@ -299,15 +295,15 @@ fn a_rule_committed_again_replaces_it_and_its_counters() {
     esw.install(0, &Rule::default().ingress(1));
     assert_eq!(esw.counters(0), (0, 0));
     assert!(esw.host[0].send(&f).is_empty());
-    assert_eq!(esw.ecpf.recv_on(1), Some(f), "an invalid rule misses");
+    assert_eq!(esw.packet_in(), Some((1, f)), "an invalid rule misses");
 }
 
 #[test]
 fn a_rule_to_a_vport_past_the_last_drops() {
     let mut esw = Esw::new();
-    esw.install(0, &Rule::default().ingress(0).forward(1 + HOST_FNS as u32));
+    esw.install(0, &Rule::default().ingress(0).forward(u32::from(VPORTS)));
     esw.ecpf.arrive(&frame(A, 0x88b5, &[7; 60]));
-    assert_eq!(esw.ecpf.recv_on(0), None);
+    assert_eq!(esw.packet_in(), None);
     for host in &mut esw.host {
         assert_eq!(host.recv(), None);
     }
@@ -315,12 +311,12 @@ fn a_rule_to_a_vport_past_the_last_drops() {
 }
 
 #[test]
-fn the_host_and_a_representor_share_the_uplink() {
+fn the_host_and_a_packet_out_share_the_uplink() {
     let mut esw = Esw::new();
     esw.install(0, &Rule::default().ingress(1).forward(0));
-    let (from_host, from_rep) = (frame(A, 0x88b5, &[8; 300]), frame(B, 0x88b5, &[9; 300]));
-    let sent = [esw.host[0].send(&from_host), esw.ecpf.send_on(0, &from_rep)].concat();
-    assert_eq!(sent, [from_host, from_rep]);
+    let (from_host, from_cpu) = (frame(A, 0x88b5, &[8; 300]), frame(B, 0x88b5, &[9; 300]));
+    let sent = [esw.host[0].send(&from_host), esw.packet_out(0, &from_cpu)].concat();
+    assert_eq!(sent, [from_host, from_cpu]);
 }
 
 #[test]
@@ -328,12 +324,10 @@ fn a_reset_of_the_eswitch_manager_empties_the_table() {
     let mut esw = Esw::new();
     esw.install(0, &Rule::default().ingress(1).drop());
     esw.ecpf.d.restart();
-    for v in 0..common::VPORTS {
-        esw.ecpf.post_on(v, 1);
-    }
+    esw.ecpf.post(1);
     let f = frame(A, 0x88b5, &[10; 60]);
     assert!(esw.host[0].send(&f).is_empty());
-    assert_eq!(esw.ecpf.recv_on(1), Some(f));
+    assert_eq!(esw.packet_in(), Some((1, f)));
 }
 
 #[test]
@@ -343,6 +337,6 @@ fn a_host_link_reset_leaves_the_table() {
     esw.host[0].d.dev.rc().reset_link();
     let f = frame(B, 0x88b5, &[11; 60]);
     esw.ecpf.arrive(&f);
-    assert_eq!(esw.ecpf.recv_on(0), None, "not a miss");
+    assert_eq!(esw.packet_in(), None, "not a miss");
     assert_eq!(esw.counters(0), (1, f.len() as u64));
 }

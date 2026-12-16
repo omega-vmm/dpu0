@@ -1,8 +1,8 @@
 // A vport's frames into the eSwitch. The first HEAD_DWS DWs of each are
 // held while dpu0_table looks up the key they give (dpu0_pkg); the frame
 // then goes out on out_* to the vport of the rule it hit, or on a miss,
-// with out_rep, to its own vport's representor; or a rule drops it. Each
-// frame that hit a rule is counted on count_*.
+// with out_cpu, to the CPU port; or a rule drops it. Each frame that hit a
+// rule is counted on count_*.
 module dpu0_ingress
   import dpu0_pkg::*;
 (
@@ -27,7 +27,7 @@ module dpu0_ingress
     output logic             out_last,
     output logic [2:0]       out_bytes,
     output logic [31:0]      out_data,
-    output logic             out_rep,
+    output logic             out_cpu,
     output logic [2:0]       out_vport,
     input  logic             out_ready,
 
@@ -125,7 +125,7 @@ module dpu0_ingress
       if (lookup && granted) begin
         hit_q     <= hit;
         index_q   <= hit_index;
-        out_rep   <= !hit;
+        out_cpu   <= !hit;
         out_vport <= hit ? hit_action.vport : vport_q;
         state_q   <= hit && hit_action.drop ? I_DROP : I_SEND;
       end

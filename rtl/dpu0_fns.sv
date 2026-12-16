@@ -3,12 +3,13 @@
 
 // A link's NF functions, the PF and its VFs, on the virtio PCI transport
 // (virtio_pci): each its own register block, the host's (dpu0_regs) or the
-// eSwitch manager's (dpu0_ecpf_regs), and NQ / 2 virtio-net queue pairs,
-// their frames on eth_* with each one's pair, 0 first.
+// eSwitch manager's (dpu0_ecpf_regs), and a virtio-net queue pair, whose
+// frames are on eth_* with its function on eth_*_pair; the eSwitch
+// manager's carry the CPU port's tag.
 module dpu0_fns #(
     parameter bit          ECPF,
     parameter int          NF,
-    parameter int          NQ,
+    parameter int          VPORTS,
     parameter int          BAR0_W,
     parameter int          CAPS_DW,
     parameter int          CAPS_DWS,
@@ -62,6 +63,7 @@ module dpu0_fns #(
   for (genvar f = 0; f < NF; f++) begin : g_fn
     if (ECPF) begin : g_mgr
       `VIRTIO_PCI_REGS(dpu0_ecpf_regs, f);
+      assign hwif_in.VPORTS.VPORTS.next = 16'(VPORTS);
       assign table_req              = hwif_out.TABLE.req;
       assign table_req_is_wr        = hwif_out.TABLE.req_is_wr;
       assign table_addr             = hwif_out.TABLE.addr;
@@ -86,6 +88,8 @@ module dpu0_fns #(
     assign table_wr_biten  = '0;
   end
   assign table_rst = !rst_n || !fn_active[0] || dev_reset[0];
+
+  localparam int NQ = 2;
 
   logic                chain, op_ready, op_valid, op_write, fin, op_done, op_err;
   logic                rs_valid, ws_valid, ws_ready, net_busy;
@@ -113,23 +117,15 @@ module dpu0_fns #(
       .fn_busy  (net_busy)
   );
 
-  // A function's reset is each of its pairs'.
-  localparam int NP = NF * NQ / 2;
-
-  logic [NP-1:0] pair_reset;
-  logic          eth_rx_ready;
-
-  for (genvar p = 0; p < NP; p++) begin : g_pair
-    assign pair_reset[p] = dev_reset[p/(NQ/2)];
-  end
+  logic eth_rx_ready;
 
   virtio_net #(
-      .NP    (NP),
-      .DATA_W(DATA_W)
+      .NP     (NF),
+      .TAG_LEN(ECPF ? TAG_LEN : 0),
+      .DATA_W (DATA_W)
   ) u_net (
       .*,
-      .dev_reset(pair_reset),
-      .busy     (net_busy)
+      .busy(net_busy)
   );
 
   logic unused;

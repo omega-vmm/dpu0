@@ -2,8 +2,8 @@
 
 // dpu0: a DPU. The host's link has virtio-net functions, the PF and its
 // VFs; the DPU's own link, ecpf, has the eSwitch manager, one function with
-// a queue pair for each vport of the eSwitch (dpu0_esw), through which the
-// DPU's OS represents it. What each link keeps resets with it.
+// a queue pair for the eSwitch's CPU port (dpu0_esw), through which the
+// DPU's OS represents each vport. What each link keeps resets with it.
 module dpu0 #(
     parameter int BAR0_W      = dpu0_pcie_pkg::BAR0_W,
     parameter int ECPF_BAR0_W = dpu0_pcie_pkg::ECPF_BAR0_W,
@@ -66,14 +66,13 @@ module dpu0 #(
     .cfg_ext_read_data(p``cfg_ext_read_data), \
     .cfg_ext_read_data_valid(p``cfg_ext_read_data_valid)
 
-  // The frames of the host's functions, host_*, and of the representors'
-  // queue pairs, rep_*, each its vport's.
+  // The frames of the host's functions, host_*, and of the CPU port, cpu_*.
   logic        host_rx_valid, host_rx_last, host_tx_valid, host_tx_last, host_tx_ready;
-  logic        rep_rx_valid, rep_rx_last, rep_tx_valid, rep_tx_last, rep_tx_ready;
+  logic        cpu_rx_valid, cpu_rx_last, cpu_tx_valid, cpu_tx_last, cpu_tx_ready;
   logic [2:0]  host_rx_bytes, host_rx_fn, host_tx_bytes, host_tx_fn;
-  logic [2:0]  rep_rx_bytes, rep_rx_vport, rep_tx_bytes, rep_tx_vport;
-  logic [31:0] host_rx_data, host_tx_data, rep_rx_data, rep_tx_data;
-  logic        host_busy, rep_busy;
+  logic [2:0]  cpu_rx_bytes, cpu_tx_bytes;
+  logic [31:0] host_rx_data, host_tx_data, cpu_rx_data, cpu_tx_data;
+  logic        host_busy, cpu_busy;
 
   // The flow table's registers, on the eSwitch manager.
   logic        table_rst, table_req, table_req_is_wr, table_rd_ack, table_wr_ack;
@@ -83,7 +82,7 @@ module dpu0 #(
   dpu0_fns #(
       .ECPF     (1'b0),
       .NF       (HOST_NF),
-      .NQ       (2),
+      .VPORTS   (VPORTS),
       .BAR0_W   (BAR0_W),
       .CAPS_DW  (CAPS_DW),
       .CAPS_DWS (CAPS_DWS),
@@ -115,7 +114,7 @@ module dpu0 #(
   dpu0_fns #(
       .ECPF     (1'b1),
       .NF       (1),
-      .NQ       (2 * VPORTS),
+      .VPORTS   (VPORTS),
       .BAR0_W   (ECPF_BAR0_W),
       .CAPS_DW  (ECPF_CAPS_DW),
       .CAPS_DWS (ECPF_CAPS_DWS),
@@ -126,10 +125,14 @@ module dpu0 #(
   ) u_ecpf (
       .clk,
       `DPU0_LINK(ecpf_),
-      .eth_rx_valid(rep_rx_valid), .eth_rx_last(rep_rx_last), .eth_rx_bytes(rep_rx_bytes),
-      .eth_rx_data (rep_rx_data),  .eth_rx_pair(rep_rx_vport),
-      .eth_tx_valid(rep_tx_valid), .eth_tx_last(rep_tx_last), .eth_tx_bytes(rep_tx_bytes),
-      .eth_tx_data (rep_tx_data),  .eth_tx_pair(rep_tx_vport),  .eth_tx_ready(rep_tx_ready),
+      .eth_rx_valid(cpu_rx_valid), .eth_rx_last(cpu_rx_last), .eth_rx_bytes(cpu_rx_bytes),
+      .eth_rx_data (cpu_rx_data),  .eth_rx_pair(3'd0),
+      .eth_tx_valid(cpu_tx_valid), .eth_tx_last(cpu_tx_last), .eth_tx_bytes(cpu_tx_bytes),
+      .eth_tx_data (cpu_tx_data),
+      /* verilator lint_off PINCONNECTEMPTY */
+      .eth_tx_pair (),
+      /* verilator lint_on PINCONNECTEMPTY */
+      .eth_tx_ready(cpu_tx_ready),
       .table_rst,
       .table_req,
       .table_req_is_wr,
@@ -139,7 +142,7 @@ module dpu0 #(
       .table_rd_ack,
       .table_rd_data,
       .table_wr_ack,
-      .busy        (rep_busy)
+      .busy        (cpu_busy)
   );
 
   logic esw_busy;
@@ -151,6 +154,6 @@ module dpu0 #(
       .busy(esw_busy)
   );
 
-  assign busy = host_busy || rep_busy || esw_busy;
+  assign busy = host_busy || cpu_busy || esw_busy;
 
 endmodule

@@ -28,6 +28,11 @@ package dpu0_pkg;
   // The frame's DWs held while its key is looked up: through the ports.
   localparam int HEAD_DWS = 10;
 
+  // The tag ahead of each frame on the CPU port, a DW: the vport it came in
+  // on, for a packet-in, or is to go out of, for a packet-out, in its low 16
+  // bits, as little-endian bytes, the rest zero.
+  localparam int TAG_LEN = 4;
+
   localparam int ENTRIES = 16;
   localparam int IDX_W   = $clog2(ENTRIES);
 

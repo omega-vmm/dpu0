@@ -1,16 +1,17 @@
 // The eSwitch. Vport 0 is the uplink, eth_*; vport 1 + f is the host's
-// function f, host_*; the eSwitch manager's queue pair v, rep_*, is vport
-// v's representor.
+// function f, host_*. The CPU port, cpu_*, is the eSwitch manager's, its
+// frames each behind a tag (dpu0_pkg, TAG_LEN).
 //
 // A frame from the uplink or the host goes through dpu0_ingress, which
 // looks it up in the flow table (dpu0_table): a rule forwards it to a vport
-// or drops it, and a miss, as a BlueField's slow path, takes it to its
-// vport's representor. A frame a representor sends goes out its vport.
+// or drops it, and a miss, as a BlueField's slow path, goes to the CPU port
+// as a packet-in, tagged with its vport. A packet-out from the CPU port
+// goes out the vport its tag names, or is dropped if there is none.
 //
-// Each destination, the uplink, the host and the representors, takes a
-// frame at a time from the sources that have one for it, in turn. A link
-// reset in the middle of a frame leaves its start to run into the next
-// frame to the same place.
+// Each destination, the uplink, the host and the CPU port, takes a frame at
+// a time from the sources that have one for it, in turn. A link reset in
+// the middle of a frame leaves its start to run into the next frame to the
+// same place.
 module dpu0_esw
   import dpu0_pkg::*;
 #(
@@ -42,17 +43,15 @@ module dpu0_esw
     input  logic [2:0]  host_tx_fn,
     output logic        host_tx_ready,
 
-    output logic        rep_rx_valid,
-    output logic        rep_rx_last,
-    output logic [2:0]  rep_rx_bytes,
-    output logic [31:0] rep_rx_data,
-    output logic [2:0]  rep_rx_vport,
-    input  logic        rep_tx_valid,
-    input  logic        rep_tx_last,
-    input  logic [2:0]  rep_tx_bytes,
-    input  logic [31:0] rep_tx_data,
-    input  logic [2:0]  rep_tx_vport,
-    output logic        rep_tx_ready,
+    output logic        cpu_rx_valid,
+    output logic        cpu_rx_last,
+    output logic [2:0]  cpu_rx_bytes,
+    output logic [31:0] cpu_rx_data,
+    input  logic        cpu_tx_valid,
+    input  logic        cpu_tx_last,
+    input  logic [2:0]  cpu_tx_bytes,
+    input  logic [31:0] cpu_tx_data,
+    output logic        cpu_tx_ready,
 
     // The flow table's registers, the eSwitch manager's, and their reset.
     input  logic        table_rst,
@@ -69,15 +68,15 @@ module dpu0_esw
 );
 
   // Sources: the uplink's and the host's frames through their ingress, and
-  // the representors'. Destinations: the uplink, the host, the representors.
-  localparam int S_UPLINK = 0, S_HOST = 1, S_REP = 2, NS = 3;
-  localparam int D_UPLINK = 0, D_HOST = 1, D_REP = 2, ND = 3;
+  // packet-outs. Destinations: the uplink, the host, the CPU port.
+  localparam int S_UPLINK = 0, S_HOST = 1, S_CPU = 2, NS = 3;
+  localparam int D_UPLINK = 0, D_HOST = 1, D_CPU = 2, ND = 3;
 
   logic [NS-1:0]       s_valid, s_last, s_ready;
   logic [NS-1:0][2:0]  s_bytes, s_vport;
   logic [NS-1:0][31:0] s_data;
   logic [NS-1:0][1:0]  s_dest;
-  logic [NS-1:0]       s_rep;
+  logic [NS-1:0]       s_cpu;
 
   // The ingresses, the uplink's first, and the lookups they take in turn.
   logic [1:0]                 lookup, granted, ing_busy, count;
@@ -115,7 +114,7 @@ module dpu0_esw
       .out_last   (s_last[S_UPLINK]),
       .out_bytes  (s_bytes[S_UPLINK]),
       .out_data   (s_data[S_UPLINK]),
-      .out_rep    (s_rep[S_UPLINK]),
+      .out_cpu    (s_cpu[S_UPLINK]),
       .out_vport  (s_vport[S_UPLINK]),
       .out_ready  (s_ready[S_UPLINK]),
       .count      (count[0]),
@@ -143,7 +142,7 @@ module dpu0_esw
       .out_last   (s_last[S_HOST]),
       .out_bytes  (s_bytes[S_HOST]),
       .out_data   (s_data[S_HOST]),
-      .out_rep    (s_rep[S_HOST]),
+      .out_cpu    (s_cpu[S_HOST]),
       .out_vport  (s_vport[S_HOST]),
       .out_ready  (s_ready[S_HOST]),
       .count      (count[1]),
@@ -174,18 +173,34 @@ module dpu0_esw
       .count_bytes
   );
 
-  assign s_valid[S_REP] = rep_tx_valid;
-  assign s_last[S_REP]  = rep_tx_last;
-  assign s_bytes[S_REP] = rep_tx_bytes;
-  assign s_data[S_REP]  = rep_tx_data;
-  assign s_vport[S_REP] = rep_tx_vport;
-  assign s_rep[S_REP]   = 1'b0;
-  assign rep_tx_ready   = s_ready[S_REP];
+  // A packet-out's tag is taken first, then its frame goes on as a source's.
+  logic       out_tagged_q, out_drop_q;
+  logic [2:0] out_vport_q;
 
-  // Where each source's frame goes: on a miss to the representors, tagged
-  // with its vport; else to its vport.
+  assign s_valid[S_CPU] = cpu_tx_valid && out_tagged_q && !out_drop_q;
+  assign s_last[S_CPU]  = cpu_tx_last;
+  assign s_bytes[S_CPU] = cpu_tx_bytes;
+  assign s_data[S_CPU]  = cpu_tx_data;
+  assign s_vport[S_CPU] = out_vport_q;
+  assign s_cpu[S_CPU]   = 1'b0;
+  assign cpu_tx_ready   = !out_tagged_q || out_drop_q || s_ready[S_CPU];
+
+  always_ff @(posedge clk) begin
+    if (!ecpf_rst_n) begin
+      out_tagged_q <= 1'b0;
+    end else if (cpu_tx_valid && cpu_tx_ready) begin
+      out_tagged_q <= !cpu_tx_last;
+      if (!out_tagged_q) begin
+        out_vport_q <= cpu_tx_data[2:0];
+        out_drop_q  <= cpu_tx_data[15:0] >= 16'(VPORTS);
+      end
+    end
+  end
+
+  // Where each source's frame goes: on a miss to the CPU port, else to its
+  // vport.
   for (genvar s = 0; s < NS; s++) begin : g_dest
-    assign s_dest[s] = s_rep[s] ? 2'(D_REP) : s_vport[s] == 3'd0 ? 2'(D_UPLINK) : 2'(D_HOST);
+    assign s_dest[s] = s_cpu[s] ? 2'(D_CPU) : s_vport[s] == 3'd0 ? 2'(D_UPLINK) : 2'(D_HOST);
   end
 
   // Each destination's source: owner_q's until its last beat, then the
@@ -197,7 +212,7 @@ module dpu0_esw
 
   assign s_rst[S_UPLINK] = !ecpf_rst_n;
   assign s_rst[S_HOST]   = !rst_n;
-  assign s_rst[S_REP]    = !ecpf_rst_n;
+  assign s_rst[S_CPU]    = !ecpf_rst_n;
 
   // The source i after `last`.
   function automatic logic [1:0] after(logic [1:0] last, int i);
@@ -217,8 +232,14 @@ module dpu0_esw
     end
   end
 
+  // A packet-in's tag goes first, as its source waits.
+  logic          in_tagged_q;
+  logic [ND-1:0] d_ready;
+
+  assign d_ready = {in_tagged_q, 2'b11};
+
   for (genvar s = 0; s < NS; s++) begin : g_ready
-    assign s_ready[s] = owner[s_dest[s]] == 2'(s);
+    assign s_ready[s] = owner[s_dest[s]] == 2'(s) && d_ready[s_dest[s]];
   end
 
   logic [ND-1:0]       d_valid, d_last;
@@ -240,9 +261,11 @@ module dpu0_esw
       if (!ecpf_rst_n || (owner_q[d] != NONE && s_rst[owner_q[d]])) begin
         owner_q[d] <= NONE;
         last_q[d]  <= 2'(NS - 1);
+        if (d == D_CPU) in_tagged_q <= 1'b0;
       end else if (d_valid[d]) begin
-        owner_q[d] <= d_last[d] ? NONE : owner[d];
-        if (d_last[d]) last_q[d] <= owner[d];
+        owner_q[d] <= d_ready[d] && d_last[d] ? NONE : owner[d];
+        if (d_ready[d] && d_last[d]) last_q[d] <= owner[d];
+        if (d == D_CPU) in_tagged_q <= !(in_tagged_q && d_last[d]);
       end
     end
   end
@@ -256,11 +279,10 @@ module dpu0_esw
   assign host_rx_bytes = d_bytes[D_HOST];
   assign host_rx_data  = d_data[D_HOST];
   assign host_rx_fn    = d_vport[D_HOST] - 3'd1;
-  assign rep_rx_valid  = d_valid[D_REP];
-  assign rep_rx_last   = d_last[D_REP];
-  assign rep_rx_bytes  = d_bytes[D_REP];
-  assign rep_rx_data   = d_data[D_REP];
-  assign rep_rx_vport  = d_vport[D_REP];
+  assign cpu_rx_valid  = d_valid[D_CPU];
+  assign cpu_rx_last   = in_tagged_q && d_last[D_CPU];
+  assign cpu_rx_bytes  = in_tagged_q ? d_bytes[D_CPU] : 3'(TAG_LEN);
+  assign cpu_rx_data   = in_tagged_q ? d_data[D_CPU] : 32'(d_vport[D_CPU]);
 
   assign busy = ing_busy != '0 || owner_q != {ND{NONE}};
 

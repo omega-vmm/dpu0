@@ -38,11 +38,15 @@ regfile dpu0_flow_table {
     reg { field {} MASK[31:0]; } MASK[8] @ 0x60;
 };
 
-// The eSwitch manager's registers: the virtio PCI transport's, for its
-// queues, and the flow table's.
+// The eSwitch manager's registers: the virtio PCI transport's, for the CPU
+// port's queue pair, and the eSwitch's.
 addrmap dpu0_ecpf_regs {
     external virtio_common_cfg COMMON @ 0x00;
     virtio_notify NOTIFY @ 0x40;
     virtio_isr ISR @ 0x44;
+    reg {
+        desc = "The uplink, then the host's functions.";
+        field { sw = r; hw = w; } VPORTS[15:0];
+    } VPORTS @ 0x48;
     external dpu0_flow_table TABLE @ 0x100;
 };
