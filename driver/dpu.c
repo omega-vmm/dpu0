@@ -56,6 +56,8 @@
 #define KEY_FLAGS 1
 #define KEY_IPV4 BIT(0)
 #define KEY_L4 BIT(1)
+#define KEY_FRAG BIT(2)
+#define KEY_FIRST_FRAG BIT(3)
 #define KEY_DST_MAC 2
 #define KEY_SRC_MAC 8
 #define KEY_ETHERTYPE 14
@@ -131,12 +133,21 @@ struct dpu_port {
 };
 
 /* A flow table entry's tc rule, and its counters as last reported. */
+/* A rule in the table, as written there, to move it to another entry. Its
+ * counts are those of its entry, the counts of entries it was moved from,
+ * carried, and what of them tc has been told, reported.
+ */
 struct dpu_rule {
 	bool used;
 	unsigned long cookie;
 	u32 prio;
-	u64 packets;
-	u64 bytes;
+	u8 key[KEY_LEN];
+	u8 mask[KEY_LEN];
+	u32 action;
+	u64 carried_packets;
+	u64 carried_bytes;
+	u64 reported_packets;
+	u64 reported_bytes;
 	u64 lastused;
 };
 
@@ -390,21 +401,12 @@ static int dpu_flower_key(struct dpu_port *port, struct flow_rule *rule,
 	u8 proto = 0;
 
 	if (rule->match.dissector->used_keys & ~known) {
-		NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches Ethernet addresses, the EtherType, IPv4 addresses and protocol, and TCP and UDP ports");
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches Ethernet addresses, the EtherType, IPv4 addresses, protocol and fragment flags, and TCP and UDP ports");
 		return -EOPNOTSUPP;
 	}
 	key[KEY_VPORT] = port->vport;
 	mask[KEY_VPORT] = 0xff;
 
-	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
-		struct flow_match_control m;
-
-		flow_rule_match_control(rule, &m);
-		if (m.mask->flags) {
-			NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches no fragment flags");
-			return -EOPNOTSUPP;
-		}
-	}
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
 		struct flow_match_basic m;
 
@@ -423,6 +425,36 @@ static int dpu_flower_key(struct dpu_port *port, struct flow_rule *rule,
 				  &m.mask->ip_proto, 1);
 			if (m.mask->ip_proto == 0xff)
 				proto = m.key->ip_proto;
+		}
+	}
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
+		const u32 known = FLOW_DIS_IS_FRAGMENT | FLOW_DIS_FIRST_FRAG;
+		struct flow_match_control m;
+		u8 set = 0, of = 0;
+
+		flow_rule_match_control(rule, &m);
+		if (m.mask->flags & ~known) {
+			NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches the fragment flags alone");
+			return -EOPNOTSUPP;
+		}
+		if (m.mask->flags && !ipv4) {
+			NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches the fragment flags of IPv4 alone");
+			return -EOPNOTSUPP;
+		}
+		if (m.mask->flags & FLOW_DIS_IS_FRAGMENT) {
+			of |= KEY_FRAG;
+			if (m.key->flags & FLOW_DIS_IS_FRAGMENT)
+				set |= KEY_FRAG;
+		}
+		if (m.mask->flags & FLOW_DIS_FIRST_FRAG) {
+			of |= KEY_FIRST_FRAG;
+			if (m.key->flags & FLOW_DIS_FIRST_FRAG)
+				set |= KEY_FIRST_FRAG;
+		}
+		if (of) {
+			dpu_match_flag(key, mask, KEY_IPV4);
+			key[KEY_FLAGS] |= set;
+			mask[KEY_FLAGS] |= of;
 		}
 	}
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS)) {
@@ -511,6 +543,47 @@ static void dpu_table_write(struct dpu *dpu, u16 index, const u8 *key,
 	iowrite32(DPU0_FLOW_TABLE__COMMIT__COMMIT_bm, dpu->regs + TABLE(COMMIT));
 }
 
+static void dpu_table_clear(struct dpu *dpu, u16 index)
+{
+	static const u8 none[KEY_LEN];
+
+	dpu_table_write(dpu, index, none, none, 0);
+}
+
+static u64 dpu_read64(struct dpu *dpu, unsigned int lo, unsigned int hi)
+{
+	return ioread32(dpu->regs + lo) |
+	       (u64)ioread32(dpu->regs + hi) << 32;
+}
+
+/* The counts of entry `index`, and of the rule there, which they add to. */
+static void dpu_table_counts(struct dpu *dpu, u16 index, u64 *packets,
+			     u64 *bytes)
+{
+	iowrite32(index, dpu->regs + TABLE(INDEX));
+	iowrite32(DPU0_FLOW_TABLE__SNAPSHOT__SNAPSHOT_bm,
+		  dpu->regs + TABLE(SNAPSHOT));
+	*packets = dpu_read64(dpu, TABLE(PACKETS_LO), TABLE(PACKETS_HI));
+	*bytes = dpu_read64(dpu, TABLE(BYTES_LO), TABLE(BYTES_HI));
+}
+
+/* Moves the rule at `from` to the free entry `to`: its frames match one
+ * entry or the other throughout, and the counts of `from` are carried.
+ */
+static void dpu_rule_move(struct dpu *dpu, u16 from, u16 to)
+{
+	struct dpu_rule *r = &dpu->rules[from];
+	u64 packets, bytes;
+
+	dpu_table_write(dpu, to, r->key, r->mask, r->action);
+	dpu_table_counts(dpu, from, &packets, &bytes);
+	dpu_table_clear(dpu, from);
+	r->carried_packets += packets;
+	r->carried_bytes += bytes;
+	dpu->rules[to] = *r;
+	r->used = false;
+}
+
 static struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
 				      u16 *index)
 {
@@ -526,11 +599,13 @@ static struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
 }
 
 /* A free entry after every rule of an earlier priority and before every
- * rule of a later one.
+ * rule of a later one, as the lowest entry matching wins. Rules are kept in
+ * that order, so if none is free there, the nearest free entry is moved to
+ * it, the rules between moving one entry towards where it was.
  */
 static int dpu_rule_place(struct dpu *dpu, u32 prio)
 {
-	int first = 0, last = dpu->entries - 1, i;
+	int first = 0, last = dpu->entries - 1, i, j;
 
 	for (i = 0; i < dpu->entries; i++) {
 		struct dpu_rule *r = &dpu->rules[i];
@@ -543,6 +618,20 @@ static int dpu_rule_place(struct dpu *dpu, u32 prio)
 	for (i = first; i <= last; i++)
 		if (!dpu->rules[i].used)
 			return i;
+	for (j = last + 1; j < dpu->entries; j++) {
+		if (!dpu->rules[j].used) {
+			for (i = j; i > last + 1; i--)
+				dpu_rule_move(dpu, i - 1, i);
+			return last + 1;
+		}
+	}
+	for (j = first - 1; j >= 0; j--) {
+		if (!dpu->rules[j].used) {
+			for (i = j; i < first - 1; i++)
+				dpu_rule_move(dpu, i + 1, i);
+			return first - 1;
+		}
+	}
 	return -ENOSPC;
 }
 
@@ -550,38 +639,34 @@ static int dpu_flower_replace(struct dpu_port *port, struct flow_cls_offload *f)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct netlink_ext_ack *extack = f->common.extack;
-	u8 key[KEY_LEN] = {}, mask[KEY_LEN] = {};
 	struct dpu *dpu = port->dpu;
-	struct dpu_rule *r;
-	u32 action;
+	struct dpu_rule new = {
+		.used = true,
+		.cookie = f->cookie,
+		.prio = f->common.prio,
+		.lastused = jiffies,
+	};
 	u16 index;
 	int err;
 
-	err = dpu_flower_key(port, rule, key, mask, extack);
+	err = dpu_flower_key(port, rule, new.key, new.mask, extack);
 	if (err)
 		return err;
-	err = dpu_flower_action(port, rule, &action, extack);
+	err = dpu_flower_action(port, rule, &new.action, extack);
 	if (err)
 		return err;
 
 	mutex_lock(&dpu->table_lock);
-	r = dpu_rule_find(dpu, f->cookie, &index);
-	if (!r) {
+	if (!dpu_rule_find(dpu, f->cookie, &index)) {
 		err = dpu_rule_place(dpu, f->common.prio);
 		if (err < 0) {
 			NL_SET_ERR_MSG_MOD(extack, "the eSwitch's flow table has no room for the rule");
 			goto out;
 		}
 		index = err;
-		r = &dpu->rules[index];
 	}
-	*r = (struct dpu_rule){
-		.used = true,
-		.cookie = f->cookie,
-		.prio = f->common.prio,
-		.lastused = jiffies,
-	};
-	dpu_table_write(dpu, index, key, mask, action);
+	dpu->rules[index] = new;
+	dpu_table_write(dpu, index, new.key, new.mask, new.action);
 	err = 0;
 out:
 	mutex_unlock(&dpu->table_lock);
@@ -590,24 +675,17 @@ out:
 
 static int dpu_flower_destroy(struct dpu *dpu, struct flow_cls_offload *f)
 {
-	static const u8 none[KEY_LEN];
 	struct dpu_rule *r;
 	u16 index;
 
 	mutex_lock(&dpu->table_lock);
 	r = dpu_rule_find(dpu, f->cookie, &index);
 	if (r) {
-		dpu_table_write(dpu, index, none, none, 0);
+		dpu_table_clear(dpu, index);
 		r->used = false;
 	}
 	mutex_unlock(&dpu->table_lock);
 	return r ? 0 : -ENOENT;
-}
-
-static u64 dpu_read64(struct dpu *dpu, unsigned int lo, unsigned int hi)
-{
-	return ioread32(dpu->regs + lo) |
-	       (u64)ioread32(dpu->regs + hi) << 32;
 }
 
 static int dpu_flower_stats(struct dpu *dpu, struct flow_cls_offload *f)
@@ -622,17 +700,16 @@ static int dpu_flower_stats(struct dpu *dpu, struct flow_cls_offload *f)
 		mutex_unlock(&dpu->table_lock);
 		return -ENOENT;
 	}
-	iowrite32(index, dpu->regs + TABLE(INDEX));
-	iowrite32(DPU0_FLOW_TABLE__SNAPSHOT__SNAPSHOT_bm,
-		  dpu->regs + TABLE(SNAPSHOT));
-	packets = dpu_read64(dpu, TABLE(PACKETS_LO), TABLE(PACKETS_HI));
-	bytes = dpu_read64(dpu, TABLE(BYTES_LO), TABLE(BYTES_HI));
-	if (packets != r->packets)
+	dpu_table_counts(dpu, index, &packets, &bytes);
+	packets += r->carried_packets;
+	bytes += r->carried_bytes;
+	if (packets != r->reported_packets)
 		r->lastused = jiffies;
-	flow_stats_update(&f->stats, bytes - r->bytes, packets - r->packets,
-			  0, r->lastused, FLOW_ACTION_HW_STATS_DELAYED);
-	r->packets = packets;
-	r->bytes = bytes;
+	flow_stats_update(&f->stats, bytes - r->reported_bytes,
+			  packets - r->reported_packets, 0, r->lastused,
+			  FLOW_ACTION_HW_STATS_DELAYED);
+	r->reported_packets = packets;
+	r->reported_bytes = bytes;
 	mutex_unlock(&dpu->table_lock);
 	return 0;
 }

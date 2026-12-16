@@ -10,6 +10,8 @@ use pci_host::{BAR0, Function};
 const KEY_DWS: usize = 8;
 const KEY_IPV4: u8 = 1;
 const KEY_L4: u8 = 2;
+const KEY_FRAG: u8 = 4;
+const KEY_FIRST_FRAG: u8 = 8;
 const UDP: u8 = 17;
 
 /// A rule: what of a frame's key it matches, as `dpu0_pkg` lays the key out,
@@ -28,9 +30,14 @@ impl Rule {
         self
     }
 
-    const fn flag(mut self, flag: u8) -> Self {
-        self.key[1] |= flag;
-        self.mask[1] |= flag;
+    const fn flag(self, flag: u8) -> Self {
+        self.flags(flag, flag)
+    }
+
+    /// Flags `mask`, those of `set` set and the rest clear.
+    const fn flags(mut self, set: u8, mask: u8) -> Self {
+        self.key[1] |= set;
+        self.mask[1] |= mask;
         self
     }
 
@@ -117,7 +124,7 @@ fn frame(dst: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// A UDP datagram to `dst`, `options` DWs of IPv4 options in its header,
-/// fragment offset `frag`.
+/// its flags and fragment offset `frag`.
 fn udp_with(dst: [u8; 4], port: u16, options: usize, frag: u16) -> Vec<u8> {
     let ihl = 5 + options as u8;
     let mut ip = vec![0x40 | ihl, 0, 0, 0, 0, 0];
@@ -240,6 +247,30 @@ fn ports_are_those_of_a_first_fragment_without_options() {
         assert!(esw.host[0].send(&f).is_empty());
         assert_eq!(esw.ecpf.recv_on(1), Some(f), "{why} misses");
     }
+}
+
+#[test]
+fn fragments_are_told_apart() {
+    const MF: u16 = 0x2000;
+    let mut esw = Esw::new();
+    let ipv4 = Rule::default().ingress(1);
+    esw.install(0, &ipv4.flags(KEY_IPV4, KEY_IPV4 | KEY_FRAG).forward(0));
+    let first = KEY_FRAG | KEY_FIRST_FRAG;
+    esw.install(1, &ipv4.flags(first, first).forward(2));
+    esw.install(2, &ipv4.flags(KEY_FRAG, first).drop());
+    let whole = udp_with([10, 0, 0, 1], 53, 0, 0);
+    assert_eq!(esw.host[0].send(&whole), std::slice::from_ref(&whole));
+    let head = udp_with([10, 0, 0, 1], 53, 0, MF);
+    assert!(esw.host[0].send(&head).is_empty());
+    assert_eq!(esw.host[1].recv(), Some(head), "a first fragment");
+    for frag in [MF | 0x10, 0x10] {
+        assert!(
+            esw.host[0]
+                .send(&udp_with([10, 0, 0, 1], 53, 0, frag))
+                .is_empty()
+        );
+    }
+    assert_eq!(esw.counters(2).0, 2, "later fragments, the last too");
 }
 
 #[test]

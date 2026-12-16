@@ -57,17 +57,21 @@ module dpu0_ingress
     return head_q[i/4][8*(i%4)+:8];
   endfunction
 
-  logic ipv4, l4;
+  logic ipv4, first, frag, l4;
   logic [7:0] k[32];
 
-  assign ipv4 = len_q >= 16'd34 && b(12) == 8'h08 && b(13) == 8'h00 && b(14)[7:4] == 4'd4;
-  assign l4   = ipv4 && len_q >= 16'd38 && b(14)[3:0] == 4'd5 && b(20)[4:0] == '0 &&
-                b(21) == '0 && (b(23) == 8'd6 || b(23) == 8'd17);
+  assign ipv4  = len_q >= 16'd34 && b(12) == 8'h08 && b(13) == 8'h00 && b(14)[7:4] == 4'd4;
+  // Fragment offset zero; with More Fragments, a fragment.
+  assign first = b(20)[4:0] == '0 && b(21) == '0;
+  assign frag  = ipv4 && (b(20)[5] || !first);
+  assign l4    = ipv4 && len_q >= 16'd38 && b(14)[3:0] == 4'd5 && first &&
+                 (b(23) == 8'd6 || b(23) == 8'd17);
 
   always_comb begin
     for (int i = 0; i < 32; i++) k[i] = '0;
     k[0] = 8'(vport_q);
-    k[1] = (ipv4 ? KEY_IPV4 : 8'h00) | (l4 ? KEY_L4 : 8'h00);
+    k[1] = (ipv4 ? KEY_IPV4 : 8'h00) | (l4 ? KEY_L4 : 8'h00) | (frag ? KEY_FRAG : 8'h00) |
+           (frag && first ? KEY_FIRST_FRAG : 8'h00);
     for (int i = 0; i < 14; i++) k[2+i] = b(i);
     if (ipv4) begin
       k[16] = b(23);
