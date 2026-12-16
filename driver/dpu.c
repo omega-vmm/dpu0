@@ -17,8 +17,8 @@
  * descriptor is its slot's, and a frame sent takes a free one.
  *
  * A tc flower rule on a representor's ingress, matching what of a frame
- * the eSwitch's key holds and redirecting to another representor or
- * dropping, goes in the eSwitch's flow table by a command on the controlq
+ * the eSwitch's key holds and mirroring and redirecting to representors
+ * or dropping, goes in the eSwitch's flow table by a command on the controlq
  * (dpu0_ctrl), to take the represented vport's frames from then on; a frame
  * no rule takes still comes up its representor. The controlq is polled: a
  * command waits for the one before it under table_lock. The table's lowest numbered rule wins, so a
@@ -72,6 +72,7 @@
 #define KEY_L4 BIT(1)
 #define KEY_FRAG BIT(2)
 #define KEY_FIRST_FRAG BIT(3)
+#define KEY_ARP BIT(4)
 #define KEY_DST_MAC 2
 #define KEY_SRC_MAC 8
 #define KEY_ETHERTYPE 14
@@ -95,7 +96,7 @@ struct dpu_cmd {
 	__le16 entry;
 	u8 action;
 	u8 reserved;
-	__le16 vport;
+	__le16 vports;
 	u8 key[KEY_LEN];
 	u8 mask[KEY_LEN];
 } __packed;
@@ -189,7 +190,7 @@ struct dpu_rule {
 	u8 key[KEY_LEN];
 	u8 mask[KEY_LEN];
 	u8 action;
-	u16 vport;
+	u16 vports;
 	u64 carried_packets;
 	u64 carried_bytes;
 	u64 reported_packets;
@@ -499,12 +500,13 @@ static int dpu_flower_key(struct dpu_port *port, struct flow_rule *rule,
 			  BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
 			  BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS) |
 			  BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
-			  BIT_ULL(FLOW_DISSECTOR_KEY_PORTS);
+			  BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_ARP);
 	bool ipv4 = false;
 	u8 proto = 0;
 
 	if (rule->match.dissector->used_keys & ~known) {
-		NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches Ethernet addresses, the EtherType, IPv4 addresses, protocol and fragment flags, and TCP and UDP ports");
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches Ethernet addresses, the EtherType, IPv4 addresses, protocol and fragment flags, TCP and UDP ports, and ARP's opcode and IPv4 addresses");
 		return -EOPNOTSUPP;
 	}
 	key[KEY_VPORT] = port->vport;
@@ -591,42 +593,69 @@ static int dpu_flower_key(struct dpu_port *port, struct flow_rule *rule,
 		dpu_match(key, mask, KEY_SRC_PORT, &m.key->src, &m.mask->src, 2);
 		dpu_match(key, mask, KEY_DST_PORT, &m.key->dst, &m.mask->dst, 2);
 	}
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ARP)) {
+		struct flow_match_arp m;
+
+		flow_rule_match_arp(rule, &m);
+		if (!is_zero_ether_addr(m.mask->sha) ||
+		    !is_zero_ether_addr(m.mask->tha)) {
+			NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches ARP's opcode and IPv4 addresses");
+			return -EOPNOTSUPP;
+		}
+		dpu_match_flag(key, mask, KEY_ARP);
+		dpu_match(key, mask, KEY_IP_PROTO, &m.key->op, &m.mask->op, 1);
+		dpu_match(key, mask, KEY_IP_SRC, &m.key->sip, &m.mask->sip, 4);
+		dpu_match(key, mask, KEY_IP_DST, &m.key->tip, &m.mask->tip, 4);
+	}
 	return 0;
 }
 
-/* The action of `rule` for `r`: a redirect to a representor of the same
- * eSwitch, or a drop.
+/* The representor of the same eSwitch that `act` sends to, if any. */
+static struct dpu_port *dpu_action_port(struct dpu_port *port,
+					const struct flow_action_entry *act)
+{
+	struct dpu_port *to;
+
+	if (!act->dev || act->dev->netdev_ops != &dpu_netdev_ops)
+		return NULL;
+	to = netdev_priv(act->dev);
+	return to->dpu == port->dpu ? to : NULL;
+}
+
+/* The action of `rule` for `r`: a drop, or a copy to each representor of
+ * the same eSwitch it mirrors to and one to that it redirects to, last.
  */
 static int dpu_flower_action(struct dpu_port *port, struct flow_rule *rule,
 			     struct dpu_rule *r, struct netlink_ext_ack *extack)
 {
 	const struct flow_action_entry *act;
 	struct dpu_port *to;
+	int i;
 
-	if (!flow_offload_has_one_action(&rule->action)) {
-		NL_SET_ERR_MSG_MOD(extack, "the eSwitch takes one action");
-		return -EOPNOTSUPP;
-	}
 	if (!flow_action_basic_hw_stats_check(&rule->action, extack))
 		return -EOPNOTSUPP;
-	act = &rule->action.entries[0];
-	switch (act->id) {
-	case FLOW_ACTION_DROP:
+	if (flow_offload_has_one_action(&rule->action) &&
+	    rule->action.entries[0].id == FLOW_ACTION_DROP) {
 		r->action = DPU_ACTION_DROP;
 		return 0;
-	case FLOW_ACTION_REDIRECT:
-		if (!act->dev || act->dev->netdev_ops != &dpu_netdev_ops)
-			break;
-		to = netdev_priv(act->dev);
-		if (to->dpu != port->dpu)
-			break;
-		r->action = DPU_ACTION_FORWARD;
-		r->vport = to->vport;
-		return 0;
-	default:
-		break;
 	}
-	NL_SET_ERR_MSG_MOD(extack, "the eSwitch redirects to a representor of its own or drops");
+	if (!flow_action_has_entries(&rule->action))
+		goto unsupported;
+	r->action = DPU_ACTION_FORWARD;
+	flow_action_for_each(i, act, &rule->action) {
+		bool last = i == rule->action.num_entries - 1;
+
+		if (act->id != (last ? FLOW_ACTION_REDIRECT : FLOW_ACTION_MIRRED))
+			goto unsupported;
+		to = dpu_action_port(port, act);
+		if (!to)
+			goto unsupported;
+		r->vports |= BIT(to->vport);
+	}
+	return 0;
+
+unsupported:
+	NL_SET_ERR_MSG_MOD(extack, "the eSwitch mirrors and then redirects to representors of its own, or drops");
 	return -EOPNOTSUPP;
 }
 
@@ -677,7 +706,7 @@ static int dpu_table_write(struct dpu *dpu, u16 index,
 	struct dpu_cmd *c = dpu_cmd(dpu, DPU_TABLE_SET, index);
 
 	c->action = r->action;
-	c->vport = cpu_to_le16(r->vport);
+	c->vports = cpu_to_le16(r->vports);
 	memcpy(c->key, r->key, KEY_LEN);
 	memcpy(c->mask, r->mask, KEY_LEN);
 	return dpu_ctrl(dpu, sizeof(*c), 0);

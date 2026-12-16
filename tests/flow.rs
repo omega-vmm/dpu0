@@ -28,6 +28,7 @@ const KEY_IPV4: u8 = 1 << 0;
 const KEY_L4: u8 = 1 << 1;
 const KEY_FRAG: u8 = 1 << 2;
 const KEY_FIRST_FRAG: u8 = 1 << 3;
+const KEY_ARP: u8 = 1 << 4;
 const KEY_DST_MAC: usize = 2;
 const KEY_ETHERTYPE: usize = 14;
 const KEY_IP_PROTO: usize = 16;
@@ -42,7 +43,7 @@ struct Rule {
     key: [u8; KEY_LEN],
     mask: [u8; KEY_LEN],
     action: u8,
-    vport: u16,
+    vports: u16,
 }
 
 impl Rule {
@@ -84,13 +85,25 @@ impl Rule {
         self.flag(KEY_IPV4).field(KEY_IP_DST, &addr[..prefix])
     }
 
+    /// ARP's opcode and target IPv4 address.
+    fn arp(self, op: u8, tip: [u8; 4]) -> Self {
+        self.flag(KEY_ARP)
+            .field(KEY_IP_PROTO, &[op])
+            .field(KEY_IP_DST, &tip)
+    }
+
     fn dst_port(self, port: u16) -> Self {
         self.flag(KEY_L4).field(KEY_DST_PORT, &port.to_be_bytes())
     }
 
-    const fn forward(mut self, vport: u16) -> Self {
+    fn forward(self, vport: u16) -> Self {
+        self.forward_each(&[vport])
+    }
+
+    /// A copy to each of `vports`.
+    fn forward_each(mut self, vports: &[u16]) -> Self {
         self.action = ACTION_FORWARD;
-        self.vport = vport;
+        self.vports = vports.iter().fold(0, |set, v| set | 1 << v);
         self
     }
 
@@ -103,7 +116,7 @@ impl Rule {
     fn set(&self, index: u16) -> Vec<u8> {
         let mut cmd = head(TABLE_SET, index);
         cmd.extend([self.action, 0]);
-        cmd.extend(self.vport.to_le_bytes());
+        cmd.extend(self.vports.to_le_bytes());
         cmd.extend(self.key);
         cmd.extend(self.mask);
         cmd
@@ -350,6 +363,7 @@ fn commands_the_table_cannot_carry_out_are_refused() {
     for (cmd, why) in [
         (rule.set(16), "an entry past the table"),
         (rule.forward(VPORTS).set(0), "a vport past the last"),
+        (rule.forward_each(&[]).set(0), "a forward to no vport"),
         (bad_action, "an action unknown"),
         (bad_class, "a class unknown"),
         (head(3, 0), "a command unknown"),
@@ -398,4 +412,90 @@ fn a_host_link_reset_leaves_the_table() {
     esw.ecpf.arrive(&f);
     assert_eq!(esw.packet_in(), None, "not a miss");
     assert_eq!(esw.counters(0), (1, f.len() as u64));
+}
+
+#[test]
+fn a_rule_forwards_a_copy_to_each_vport() {
+    let mut esw = Esw::new();
+    esw.install(0, &Rule::default().ingress(1).forward_each(&[0, 2, 3]));
+    let f = frame(B, 0x88b5, &[13; 200]);
+    assert_eq!(
+        esw.host[0].send(&f),
+        std::slice::from_ref(&f),
+        "to the uplink"
+    );
+    assert_eq!(esw.host[1].recv().as_ref(), Some(&f));
+    assert_eq!(esw.host[2].recv().as_ref(), Some(&f));
+    assert_eq!(esw.packet_in(), None);
+    assert_eq!(esw.counters(0), (1, f.len() as u64), "counted once");
+}
+
+#[test]
+fn the_copies_of_a_frame_give_up_its_slot() {
+    let mut esw = Esw::new();
+    esw.install(0, &Rule::default().ingress(0).forward_each(&[1, 2]));
+    // More frames than the packet buffer has slots.
+    for i in 0..100_u8 {
+        let f = frame(B, 0x88b5, &[i; 60]);
+        esw.ecpf.arrive(&f);
+        for host in &mut esw.host[..2] {
+            assert_eq!(host.recv().as_ref(), Some(&f), "frame {i}");
+            host.post(1);
+        }
+    }
+}
+
+#[test]
+fn a_full_queue_drops_only_its_copy() {
+    // The host function's buffers, the frame it holds, and its queue.
+    const ROOM: usize = common::POSTED + 1 + 8;
+    let mut esw = Esw::new();
+    esw.install(0, &Rule::default().ingress(0).forward_each(&[1, 2]));
+    let frames: Vec<_> = (0..ROOM as u8 + 3)
+        .map(|i| frame(B, 0x88b5, &[i; 80]))
+        .collect();
+    for f in &frames {
+        esw.ecpf.arrive(f);
+        assert_eq!(esw.host[1].recv().as_ref(), Some(f), "the other copy");
+        esw.host[1].post(1);
+    }
+    esw.host[0].post(frames.len());
+    for f in &frames[..ROOM] {
+        assert_eq!(esw.host[0].recv().as_ref(), Some(f));
+    }
+    assert_eq!(esw.host[0].recv(), None, "those past its queue dropped");
+}
+
+/// An ARP packet of `op` for IPv4 over Ethernet, of protocol `ptype`, from
+/// 10.0.0.2 to `tip`.
+fn arp(op: u16, ptype: u16, tip: [u8; 4]) -> Vec<u8> {
+    let mut p = vec![0, 1];
+    p.extend(ptype.to_be_bytes());
+    p.extend([6, 4]);
+    p.extend(op.to_be_bytes());
+    p.extend(A);
+    p.extend([10, 0, 0, 2]);
+    p.extend([0; 6]);
+    p.extend(tip);
+    p.resize(46, 0);
+    frame([0xff; 6], 0x0806, &p)
+}
+
+#[test]
+fn an_arp_request_is_matched_by_its_opcode_and_target() {
+    const REQUEST: u16 = 1;
+    let mut esw = Esw::new();
+    let rule = Rule::default().ingress(1).arp(REQUEST as u8, [10, 0, 0, 1]);
+    esw.install(0, &rule.forward_each(&[0, 2]));
+    let request = arp(REQUEST, 0x0800, [10, 0, 0, 1]);
+    assert_eq!(esw.host[0].send(&request), std::slice::from_ref(&request));
+    assert_eq!(esw.host[1].recv(), Some(request));
+    for (f, why) in [
+        (arp(2, 0x0800, [10, 0, 0, 1]), "a reply"),
+        (arp(REQUEST, 0x0800, [10, 0, 0, 3]), "another target"),
+        (arp(REQUEST, 0x86dd, [10, 0, 0, 1]), "not for IPv4"),
+    ] {
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.packet_in(), Some((1, f)), "{why} misses");
+    }
 }

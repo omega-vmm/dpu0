@@ -7,10 +7,12 @@
 // classified, one at a time. One from the uplink or the host is parsed
 // (dpu0_parser) and its key looked up in the flow table (dpu0_table),
 // which the eSwitch manager's commands write (dpu0_ctrl): a rule forwards
-// it to a vport or drops it, and a miss, as a BlueField's slow path, goes
-// to the CPU port as a packet-in tagged with its vport. A packet-out from the CPU port goes to
-// the vport its tag names, or is dropped if there is none. Each vport and
-// the CPU port has a queue, and a frame for a full one is dropped; each
+// it to a set of vports, a copy each, or drops it, and a miss, as a
+// BlueField's slow path, goes to the CPU port as a packet-in tagged with
+// its vport. A packet-out from the CPU port goes to the vport its tag
+// names, or is dropped if there is none. Each vport and the CPU port has a
+// queue, and a copy for a full one is dropped. The copies of a frame share
+// its slot, which counts the queues and egresses it is still for; each
 // destination's dpu0_egress takes its frames out, the host's functions in
 // turn, each as it has room. A link reset in the middle of a frame leaves
 // its start to run into the next frame to the same place.
@@ -257,29 +259,33 @@ module dpu0_esw
       .count_bytes(16'(cd.len))
   );
 
-  // Where the frame goes: a queue, or dropped and its slot freed.
-  int   to;
-  logic drop, enq, class_free;
+  // The queues the frame goes to, those of them with room, and whether it
+  // goes to none, its slot freed.
+  logic [NQUEUES-1:0] dest, enq;
+  logic               class_free;
 
   logic [QP_W:0]     count_q[NQUEUES];
   logic [QP_W-1:0]   head_q[NQUEUES], tail_q[NQUEUES];
   desc_t             q_q[NQUEUES][QDEPTH];
 
   always_comb begin
+    dest = '0;
     if (c == CPU) begin
-      to   = int'(cd.vport);
-      drop = frame_drop[c];
+      if (!frame_drop[c]) dest[cd.vport] = 1'b1;
     end else if (hit) begin
-      to   = int'(hit_action.vport);
-      drop = hit_action.drop;
+      dest[VPORTS-1:0] = hit_action.vports[VPORTS-1:0];
     end else begin
-      to   = Q_CPU;
-      drop = 1'b0;
+      dest[Q_CPU] = 1'b1;
     end
   end
 
-  assign enq        = classified != '0 && !drop && count_q[to] != (QP_W + 1)'(QDEPTH);
-  assign class_free = classified != '0 && !enq;
+  for (genvar q = 0; q < NQUEUES; q++) begin : g_enq
+    assign enq[q] = classified != '0 && dest[q] && count_q[q] != (QP_W + 1)'(QDEPTH);
+  end
+  assign class_free = classified != '0 && enq == '0;
+
+  // Each slot's references: the queues and egresses its frame is still for.
+  logic [$clog2(NQUEUES+1)-1:0] refs_q[SLOTS];
 
   // The egresses, the uplink's, the host's and the CPU port's, and the
   // queues each takes from: the uplink's, the host's functions', the CPU
@@ -408,12 +414,21 @@ module dpu0_esw
       end
     end else begin
       for (int s = 0; s < N; s++) if (alloc_granted[s]) free_q[alloc_slot] <= 1'b0;
-      for (int e = 0; e < N; e++) if (free[e]) free_q[free_slot[e]] <= 1'b1;
+      if (classified != '0) refs_q[cd.slot] <= $bits(refs_q[0])'($countones(enq));
       if (class_free) free_q[cd.slot] <= 1'b1;
+      for (int i = 0; i < SLOTS; i++) begin
+        logic [$bits(refs_q[0])-1:0] n;
+        n = '0;
+        for (int e = 0; e < N; e++) if (free[e] && free_slot[e] == SLOT_W'(i)) n += 1'b1;
+        if (n != '0) begin
+          refs_q[i] <= refs_q[i] - n;
+          if (refs_q[i] == n) free_q[i] <= 1'b1;
+        end
+      end
 
       for (int q = 0; q < NQUEUES; q++) begin
         logic in, out;
-        in  = enq && to == q;
+        in  = enq[q];
         out = pop[q];
         if (in) begin
           q_q[q][tail_q[q]] <= cd;
@@ -428,6 +443,6 @@ module dpu0_esw
   assign busy = in_busy != '0 || e_busy != '0;
 
   logic unused;
-  assign unused = ^{uplink_q, uplink_vport, host_vport, cpu_q};
+  assign unused = ^{uplink_q, uplink_vport, host_vport, cpu_q, hit_action.vports};
 
 endmodule

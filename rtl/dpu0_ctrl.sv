@@ -5,15 +5,15 @@
 //   2-3   entry of the flow table (dpu0_table)
 // and for TABLE_SET the rule:
 //   4     action, ACTION_FORWARD or ACTION_DROP
-//   6-7   the vport to forward to
+//   6-7   the vports to forward to, bit v vport v's
 //   8-39  key (dpu0_pkg)            40-71 mask
 // TABLE_SET puts the rule in the entry, its counters cleared; TABLE_DEL
 // takes the entry's out; TABLE_READ's result is the entry's counters, its
 // frames then its bytes, 8 bytes each. The ack, VIRTIO_NET_OK or
 // VIRTIO_NET_ERR, is the last byte written: after the result if the
 // command was carried out, alone if not, as for a class, command, entry or
-// action unknown, a vport past the last, or a chain too short for the
-// command or its result. A chain with nothing writable is used as it is.
+// action unknown, a forward to no vport or one past the last, or a chain
+// too short for the command or its result. A chain with nothing writable is used as it is.
 module dpu0_ctrl
   import dpu0_pkg::*;
 #(
@@ -69,19 +69,20 @@ module dpu0_ctrl
   logic [127:0]             counts_q;
 
   logic [7:0]  class_, command, action;
-  logic [15:0] entry, vport;
+  logic [15:0] entry, vports;
   logic        ok, read;
 
   assign class_  = cmd_q[7:0];
   assign command = cmd_q[15:8];
   assign entry   = cmd_q[31:16];
   assign action  = cmd_q[39:32];
-  assign vport   = cmd_q[63:48];
+  assign vports  = cmd_q[63:48];
   assign read    = command == TABLE_READ;
   assign ok      = chain_rlen >= 32'(HEAD_LEN) && class_ == CLASS_TABLE &&
                    entry < 16'(ENTRIES) &&
                    (command == TABLE_SET && chain_rlen >= 32'(SET_LEN) &&
-                    (action == ACTION_DROP || action == ACTION_FORWARD && vport < 16'(VPORTS)) ||
+                    (action == ACTION_DROP ||
+                     action == ACTION_FORWARD && vports != '0 && vports >> VPORTS == '0) ||
                     command == TABLE_DEL ||
                     read && chain_wlen >= 32'(READ_LEN + 1));
 
@@ -90,7 +91,7 @@ module dpu0_ctrl
   assign table_entry  = entry[IDX_W-1:0];
   assign table_key    = cmd_q[8*8+:KEY_W];
   assign table_mask   = cmd_q[8*40+:KEY_W];
-  assign table_action = '{drop: action == ACTION_DROP, vport: vport[2:0]};
+  assign table_action = '{vports: action == ACTION_DROP ? 8'd0 : vports[7:0]};
 
   assign want     = state_q == C_IDLE;
   assign busy     = state_q != C_IDLE;
@@ -149,6 +150,6 @@ module dpu0_ctrl
   end
 
   logic unused;
-  assign unused = ^{cmd_q, entry[15:IDX_W], vport[15:3]};
+  assign unused = ^{cmd_q, entry[15:IDX_W]};
 
 endmodule

@@ -1,5 +1,5 @@
 // The eSwitch's flow table, a P4 ternary table: ENTRIES rules, each a key
-// and mask (dpu0_pkg) and an action, to forward to a vport or drop. A key
+// and mask (dpu0_pkg) and an action, to forward to vports or drop. A key
 // looked up takes the action of the lowest numbered valid rule it matches
 // where the rule's mask is set, or misses. Each rule counts the frames that
 // take it and their bytes.

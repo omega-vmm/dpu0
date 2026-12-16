@@ -1,8 +1,8 @@
 // A destination's frames out of the packet buffer (dpu0_esw), from its NQ
 // queues in turn: the next frame of the next queue with one whose place has
 // room, a beat as the buffer's read port is granted, on out_* the cycle
-// after, with its queue and descriptor's vport. A frame's slot is freed as
-// its last beat is read; the next frame is chosen once that beat is out, so
+// after, with its queue and descriptor's vport. A frame's slot is let go,
+// on free, as its last beat is read; the next frame is chosen once that beat is out, so
 // that the place it went has said whether it has room for another.
 module dpu0_egress
   import dpu0_pkg::*;

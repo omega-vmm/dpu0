@@ -1,6 +1,6 @@
 // The eSwitch's parser: a frame's key (dpu0_pkg) from its first beat, `len`
-// bytes long, and the vport it came in on. It parses Ethernet, then IPv4,
-// then TCP or UDP.
+// bytes long, and the vport it came in on. It parses Ethernet, then IPv4
+// and TCP or UDP, or ARP.
 module dpu0_parser
   import dpu0_pkg::*;
 (
@@ -14,7 +14,7 @@ module dpu0_parser
     return head[8*i+:8];
   endfunction
 
-  logic ipv4, first, frag, l4;
+  logic ipv4, first, frag, l4, arp;
   logic [7:0] k[32];
 
   assign ipv4  = len >= LEN_W'(34) && b(12) == 8'h08 && b(13) == 8'h00 && b(14)[7:4] == 4'd4;
@@ -23,22 +23,33 @@ module dpu0_parser
   assign frag  = ipv4 && (b(20)[5] || !first);
   assign l4    = ipv4 && len >= LEN_W'(38) && b(14)[3:0] == 4'd5 && first &&
                  (b(23) == 8'd6 || b(23) == 8'd17);
+  // Ethernet hardware addresses, 6 bytes, and IPv4 protocol addresses, 4.
+  assign arp   = len >= LEN_W'(42) && b(12) == 8'h08 && b(13) == 8'h06 && b(14) == 8'h00 &&
+                 b(15) == 8'h01 && b(16) == 8'h08 && b(17) == 8'h00 && b(18) == 8'd6 &&
+                 b(19) == 8'd4;
 
   always_comb begin
     for (int i = 0; i < 32; i++) k[i] = '0;
     k[0] = 8'(vport);
     k[1] = (ipv4 ? KEY_IPV4 : 8'h00) | (l4 ? KEY_L4 : 8'h00) | (frag ? KEY_FRAG : 8'h00) |
-           (frag && first ? KEY_FIRST_FRAG : 8'h00);
+           (frag && first ? KEY_FIRST_FRAG : 8'h00) | (arp ? KEY_ARP : 8'h00);
     for (int i = 0; i < 14; i++) k[2+i] = b(i);
     if (ipv4) begin
       k[16] = b(23);
       for (int i = 0; i < 8; i++) k[20+i] = b(26 + i);
     end
     if (l4) for (int i = 0; i < 4; i++) k[28+i] = b(34 + i);
+    if (arp) begin
+      k[16] = b(21);
+      for (int i = 0; i < 4; i++) begin
+        k[20+i] = b(28 + i);
+        k[24+i] = b(38 + i);
+      end
+    end
     for (int i = 0; i < 32; i++) key[8*i+:8] = k[i];
   end
 
   logic unused;
-  assign unused = ^head[511:8*38];
+  assign unused = ^head[511:8*42];
 
 endmodule
