@@ -1,3 +1,5 @@
+e2e = "dpu host"
+
 [pcie]
 vendor-id = 0x1234
 device-id = 0x0d00
@@ -6,6 +8,9 @@ class-code = 0x020000
 bar0 = 0x1000
 
 # The eSwitch manager, on the DPU's own side.
+[link.ecpf]
+e2e = "dpu ecpf"
+
 [link.ecpf.pcie]
 vendor-id = 0x1234
 device-id = 0x0d01
