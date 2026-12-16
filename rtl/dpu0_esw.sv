@@ -1,14 +1,21 @@
 // The eSwitch. Vport 0 is the uplink, eth_*; vport 1 + f is the host's
 // function f, host_*; the eSwitch manager's queue pair v, rep_*, is vport
-// v's representor. With no rules, as a BlueField's slow path, a frame from
-// a vport goes to its representor, and a frame a representor sends goes
-// out its vport.
+// v's representor.
 //
-// The representors take frames from the host and the uplink a frame at a
-// time, from each in turn; every other path is direct. A link reset in the
-// middle of a frame leaves its start to run into the next frame to the same
-// place.
-module dpu0_esw (
+// A frame from the uplink or the host goes through dpu0_ingress, which
+// looks it up in the flow table (dpu0_table): a rule forwards it to a vport
+// or drops it, and a miss, as a BlueField's slow path, takes it to its
+// vport's representor. A frame a representor sends goes out its vport.
+//
+// Each destination, the uplink, the host and the representors, takes a
+// frame at a time from the sources that have one for it, in turn. A link
+// reset in the middle of a frame leaves its start to run into the next
+// frame to the same place.
+module dpu0_esw
+  import dpu0_pkg::*;
+#(
+    parameter int VPORTS
+) (
     input  logic        clk,
     input  logic        rst_n,
     input  logic        ecpf_rst_n,
@@ -47,75 +54,217 @@ module dpu0_esw (
     input  logic [2:0]  rep_tx_vport,
     output logic        rep_tx_ready,
 
+    // The flow table's registers, the eSwitch manager's, and their reset.
+    input  logic        table_rst,
+    input  logic        table_req,
+    input  logic        table_req_is_wr,
+    input  logic [6:0]  table_addr,
+    input  logic [31:0] table_wr_data,
+    input  logic [31:0] table_wr_biten,
+    output logic        table_rd_ack,
+    output logic [31:0] table_rd_data,
+    output logic        table_wr_ack,
+
     output logic        busy
 );
 
-  // A representor's frame goes out its vport, which always takes it.
-  assign rep_tx_ready  = 1'b1;
-  assign eth_tx_valid  = rep_tx_valid && rep_tx_vport == 3'd0;
-  assign eth_tx_last   = rep_tx_last;
-  assign eth_tx_bytes  = rep_tx_bytes;
-  assign eth_tx_data   = rep_tx_data;
-  assign host_rx_valid = rep_tx_valid && rep_tx_vport != 3'd0;
-  assign host_rx_last  = rep_tx_last;
-  assign host_rx_bytes = rep_tx_bytes;
-  assign host_rx_data  = rep_tx_data;
-  assign host_rx_fn    = rep_tx_vport - 3'd1;
+  // Sources: the uplink's and the host's frames through their ingress, and
+  // the representors'. Destinations: the uplink, the host, the representors.
+  localparam int S_UPLINK = 0, S_HOST = 1, S_REP = 2, NS = 3;
+  localparam int D_UPLINK = 0, D_HOST = 1, D_REP = 2, ND = 3;
 
-  // The source of the representors' frame: owner_q's until its last beat,
-  // then whichever has one, the other first.
-  typedef enum logic [1:0] {S_NONE, S_HOST, S_UPLINK} src_t;
+  logic [NS-1:0]       s_valid, s_last, s_ready;
+  logic [NS-1:0][2:0]  s_bytes, s_vport;
+  logic [NS-1:0][31:0] s_data;
+  logic [NS-1:0][1:0]  s_dest;
+  logic [NS-1:0]       s_rep;
 
-  src_t owner_q, owner;
-  logic last_host_q;
+  // The ingresses, the uplink's first, and the lookups they take in turn.
+  logic [1:0]                 lookup, granted, ing_busy, count;
+  logic [1:0][KEY_W-1:0]      key;
+  logic [1:0][IDX_W-1:0]      count_index;
+  logic [1:0][15:0]           count_bytes;
+  logic                       hit, turn_q;
+  logic [IDX_W-1:0]           hit_index;
+  action_t                    hit_action;
 
-  always_comb begin
-    owner = owner_q;
-    if (owner_q == S_NONE) begin
-      if (host_tx_valid && (!eth_rx_valid || !last_host_q)) owner = S_HOST;
-      else if (eth_rx_valid) owner = S_UPLINK;
-    end
-  end
-
-  assign host_tx_ready = owner == S_HOST;
-  assign eth_rx_ready  = owner == S_UPLINK;
-
-  always_comb begin
-    case (owner)
-      S_HOST: begin
-        rep_rx_valid = host_tx_valid;
-        rep_rx_last  = host_tx_last;
-        rep_rx_bytes = host_tx_bytes;
-        rep_rx_data  = host_tx_data;
-        rep_rx_vport    = host_tx_fn + 3'd1;
-      end
-      S_UPLINK: begin
-        rep_rx_valid = eth_rx_valid;
-        rep_rx_last  = eth_rx_last;
-        rep_rx_bytes = eth_rx_bytes;
-        rep_rx_data  = eth_rx_data;
-        rep_rx_vport    = 3'd0;
-      end
-      default: begin
-        rep_rx_valid = 1'b0;
-        rep_rx_last  = 1'b0;
-        rep_rx_bytes = '0;
-        rep_rx_data  = '0;
-        rep_rx_vport    = '0;
-      end
-    endcase
-  end
-
-  assign busy = owner_q != S_NONE;
+  assign granted[0] = lookup[0] && (!lookup[1] || !turn_q);
+  assign granted[1] = lookup[1] && !granted[0];
 
   always_ff @(posedge clk) begin
-    if (!ecpf_rst_n || (!rst_n && owner_q == S_HOST)) begin
-      owner_q     <= S_NONE;
-      last_host_q <= 1'b0;
-    end else if (rep_rx_valid) begin
-      owner_q <= rep_rx_last ? S_NONE : owner;
-      if (rep_rx_last) last_host_q <= owner == S_HOST;
+    if (!ecpf_rst_n) turn_q <= 1'b0;
+    else if (granted != '0) turn_q <= granted[0];
+  end
+
+  dpu0_ingress u_uplink (
+      .clk,
+      .rst_n      (ecpf_rst_n),
+      .in_valid   (eth_rx_valid),
+      .in_last    (eth_rx_last),
+      .in_bytes   (eth_rx_bytes),
+      .in_data    (eth_rx_data),
+      .in_vport   (3'd0),
+      .in_ready   (eth_rx_ready),
+      .lookup     (lookup[0]),
+      .key        (key[0]),
+      .granted    (granted[0]),
+      .hit,
+      .hit_index,
+      .hit_action,
+      .out_valid  (s_valid[S_UPLINK]),
+      .out_last   (s_last[S_UPLINK]),
+      .out_bytes  (s_bytes[S_UPLINK]),
+      .out_data   (s_data[S_UPLINK]),
+      .out_rep    (s_rep[S_UPLINK]),
+      .out_vport  (s_vport[S_UPLINK]),
+      .out_ready  (s_ready[S_UPLINK]),
+      .count      (count[0]),
+      .count_index(count_index[0]),
+      .count_bytes(count_bytes[0]),
+      .busy       (ing_busy[0])
+  );
+
+  dpu0_ingress u_host (
+      .clk,
+      .rst_n,
+      .in_valid   (host_tx_valid),
+      .in_last    (host_tx_last),
+      .in_bytes   (host_tx_bytes),
+      .in_data    (host_tx_data),
+      .in_vport   (host_tx_fn + 3'd1),
+      .in_ready   (host_tx_ready),
+      .lookup     (lookup[1]),
+      .key        (key[1]),
+      .granted    (granted[1]),
+      .hit,
+      .hit_index,
+      .hit_action,
+      .out_valid  (s_valid[S_HOST]),
+      .out_last   (s_last[S_HOST]),
+      .out_bytes  (s_bytes[S_HOST]),
+      .out_data   (s_data[S_HOST]),
+      .out_rep    (s_rep[S_HOST]),
+      .out_vport  (s_vport[S_HOST]),
+      .out_ready  (s_ready[S_HOST]),
+      .count      (count[1]),
+      .count_index(count_index[1]),
+      .count_bytes(count_bytes[1]),
+      .busy       (ing_busy[1])
+  );
+
+  dpu0_table #(
+      .VPORTS(VPORTS)
+  ) u_table (
+      .clk,
+      .rst        (table_rst),
+      .req        (table_req),
+      .req_is_wr  (table_req_is_wr),
+      .addr       (table_addr),
+      .wr_data    (table_wr_data),
+      .wr_biten   (table_wr_biten),
+      .rd_ack     (table_rd_ack),
+      .rd_data    (table_rd_data),
+      .wr_ack     (table_wr_ack),
+      .key        (granted[0] ? key[0] : key[1]),
+      .hit,
+      .hit_index,
+      .hit_action,
+      .count,
+      .count_index,
+      .count_bytes
+  );
+
+  assign s_valid[S_REP] = rep_tx_valid;
+  assign s_last[S_REP]  = rep_tx_last;
+  assign s_bytes[S_REP] = rep_tx_bytes;
+  assign s_data[S_REP]  = rep_tx_data;
+  assign s_vport[S_REP] = rep_tx_vport;
+  assign s_rep[S_REP]   = 1'b0;
+  assign rep_tx_ready   = s_ready[S_REP];
+
+  // Where each source's frame goes: on a miss to the representors, tagged
+  // with its vport; else to its vport.
+  for (genvar s = 0; s < NS; s++) begin : g_dest
+    assign s_dest[s] = s_rep[s] ? 2'(D_REP) : s_vport[s] == 3'd0 ? 2'(D_UPLINK) : 2'(D_HOST);
+  end
+
+  // Each destination's source: owner_q's until its last beat, then the
+  // next in turn after last_q that has a frame for it, NS for none.
+  localparam logic [1:0] NONE = 2'(NS);
+
+  logic [ND-1:0][1:0] owner_q, last_q, owner;
+  logic [NS-1:0]      s_rst;
+
+  assign s_rst[S_UPLINK] = !ecpf_rst_n;
+  assign s_rst[S_HOST]   = !rst_n;
+  assign s_rst[S_REP]    = !ecpf_rst_n;
+
+  // The source i after `last`.
+  function automatic logic [1:0] after(logic [1:0] last, int i);
+    return 2'((int'(last) + i) % NS);
+  endfunction
+
+  always_comb begin
+    for (int d = 0; d < ND; d++) begin
+      owner[d] = owner_q[d];
+      if (owner_q[d] == NONE) begin
+        for (int i = NS; i >= 1; i--) begin
+          if (s_valid[after(last_q[d], i)] && s_dest[after(last_q[d], i)] == 2'(d)) begin
+            owner[d] = after(last_q[d], i);
+          end
+        end
+      end
     end
   end
+
+  for (genvar s = 0; s < NS; s++) begin : g_ready
+    assign s_ready[s] = owner[s_dest[s]] == 2'(s);
+  end
+
+  logic [ND-1:0]       d_valid, d_last;
+  logic [ND-1:0][2:0]  d_bytes, d_vport;
+  logic [ND-1:0][31:0] d_data;
+
+  for (genvar d = 0; d < ND; d++) begin : g_out
+    logic [1:0] o;
+    assign o          = owner[d] == NONE ? 2'd0 : owner[d];
+    assign d_valid[d] = owner[d] != NONE && s_valid[o];
+    assign d_last[d]  = s_last[o];
+    assign d_bytes[d] = s_bytes[o];
+    assign d_data[d]  = s_data[o];
+    assign d_vport[d] = s_vport[o];
+  end
+
+  always_ff @(posedge clk) begin
+    for (int d = 0; d < ND; d++) begin
+      if (!ecpf_rst_n || (owner_q[d] != NONE && s_rst[owner_q[d]])) begin
+        owner_q[d] <= NONE;
+        last_q[d]  <= 2'(NS - 1);
+      end else if (d_valid[d]) begin
+        owner_q[d] <= d_last[d] ? NONE : owner[d];
+        if (d_last[d]) last_q[d] <= owner[d];
+      end
+    end
+  end
+
+  assign eth_tx_valid  = d_valid[D_UPLINK];
+  assign eth_tx_last   = d_last[D_UPLINK];
+  assign eth_tx_bytes  = d_bytes[D_UPLINK];
+  assign eth_tx_data   = d_data[D_UPLINK];
+  assign host_rx_valid = d_valid[D_HOST];
+  assign host_rx_last  = d_last[D_HOST];
+  assign host_rx_bytes = d_bytes[D_HOST];
+  assign host_rx_data  = d_data[D_HOST];
+  assign host_rx_fn    = d_vport[D_HOST] - 3'd1;
+  assign rep_rx_valid  = d_valid[D_REP];
+  assign rep_rx_last   = d_last[D_REP];
+  assign rep_rx_bytes  = d_bytes[D_REP];
+  assign rep_rx_data   = d_data[D_REP];
+  assign rep_rx_vport  = d_vport[D_REP];
+
+  assign busy = ing_busy != '0 || owner_q != {ND{NONE}};
+
+  logic unused;
+  assign unused = ^d_vport[D_UPLINK];
 
 endmodule

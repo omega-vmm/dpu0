@@ -1,6 +1,45 @@
 `include "virtio_pci.rdl"
+
+// The eSwitch's flow table (dpu0_table).
+regfile dpu0_flow_table {
+    desc = "Rules a frame's key (dpu0_pkg) is looked up in: the lowest
+            numbered valid rule it matches, where the rule's mask is set,
+            forwards it or drops it; one it misses goes to its vport's
+            representor. KEY, MASK and ACTION stage a rule.";
+    default regwidth = 32;
+    default accesswidth = 32;
+    default sw = rw;
+    default hw = na;
+
+    reg {
+        field { sw = r; } ENTRIES[15:0];
+        field { sw = r; } KEY_DWS[23:16];
+    } INFO @ 0x00;
+    reg { field {} INDEX[15:0]; } INDEX @ 0x04;
+    reg {
+        field { desc = "The vport to forward to."; } VPORT[2:0];
+        field {} DROP[8:8];
+        field {} VALID[31:31];
+    } ACTION @ 0x08;
+    reg {
+        desc = "A write puts the rule staged in entry INDEX, its counters
+                cleared.";
+        field { sw = w; } COMMIT[0:0];
+    } COMMIT @ 0x0c;
+    reg {
+        desc = "A write latches entry INDEX's counters.";
+        field { sw = w; } SNAPSHOT[0:0];
+    } SNAPSHOT @ 0x10;
+    reg { field { sw = r; } PACKETS[31:0]; } PACKETS_LO @ 0x18;
+    reg { field { sw = r; } PACKETS[31:0]; } PACKETS_HI @ 0x1c;
+    reg { field { sw = r; } BYTES[31:0]; } BYTES_LO @ 0x20;
+    reg { field { sw = r; } BYTES[31:0]; } BYTES_HI @ 0x24;
+    reg { field {} KEY[31:0]; } KEY[8] @ 0x40;
+    reg { field {} MASK[31:0]; } MASK[8] @ 0x60;
+};
+
 // The eSwitch manager's registers: the virtio PCI transport's, for its
-// queues.
+// queues, and the flow table's.
 addrmap dpu0_ecpf_regs {
     default regwidth = 32;
     default accesswidth = 32;
@@ -10,4 +49,5 @@ addrmap dpu0_ecpf_regs {
     external virtio_common_cfg COMMON @ 0x00;
     virtio_notify NOTIFY @ 0x40;
     virtio_isr ISR @ 0x44;
+    external dpu0_flow_table TABLE @ 0x100;
 };

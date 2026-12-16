@@ -75,6 +75,11 @@ module dpu0 #(
   logic [31:0] host_rx_data, host_tx_data, rep_rx_data, rep_tx_data;
   logic        host_busy, rep_busy;
 
+  // The flow table's registers, on the eSwitch manager.
+  logic        table_rst, table_req, table_req_is_wr, table_rd_ack, table_wr_ack;
+  logic [6:0]  table_addr;
+  logic [31:0] table_wr_data, table_wr_biten, table_rd_data;
+
   dpu0_fns #(
       .ECPF     (1'b0),
       .NF       (HOST_NF),
@@ -93,7 +98,18 @@ module dpu0 #(
       .eth_rx_data (host_rx_data),  .eth_rx_pair(host_rx_fn),
       .eth_tx_valid(host_tx_valid), .eth_tx_last(host_tx_last), .eth_tx_bytes(host_tx_bytes),
       .eth_tx_data (host_tx_data),  .eth_tx_pair(host_tx_fn),  .eth_tx_ready(host_tx_ready),
-      .busy        (host_busy)
+      /* verilator lint_off PINCONNECTEMPTY */
+      .table_rst      (),
+      .table_req      (),
+      .table_req_is_wr(),
+      .table_addr     (),
+      .table_wr_data  (),
+      .table_wr_biten (),
+      /* verilator lint_on PINCONNECTEMPTY */
+      .table_rd_ack   (1'b0),
+      .table_rd_data  ('0),
+      .table_wr_ack   (1'b0),
+      .busy           (host_busy)
   );
 
   dpu0_fns #(
@@ -114,12 +130,26 @@ module dpu0 #(
       .eth_rx_data (rep_rx_data),  .eth_rx_pair(rep_rx_vport),
       .eth_tx_valid(rep_tx_valid), .eth_tx_last(rep_tx_last), .eth_tx_bytes(rep_tx_bytes),
       .eth_tx_data (rep_tx_data),  .eth_tx_pair(rep_tx_vport),  .eth_tx_ready(rep_tx_ready),
+      .table_rst,
+      .table_req,
+      .table_req_is_wr,
+      .table_addr,
+      .table_wr_data,
+      .table_wr_biten,
+      .table_rd_ack,
+      .table_rd_data,
+      .table_wr_ack,
       .busy        (rep_busy)
   );
 
   logic esw_busy;
 
-  dpu0_esw u_esw (.*, .busy(esw_busy));
+  dpu0_esw #(
+      .VPORTS(VPORTS)
+  ) u_esw (
+      .*,
+      .busy(esw_busy)
+  );
 
   assign busy = host_busy || rep_busy || esw_busy;
 

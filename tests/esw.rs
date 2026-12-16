@@ -2,42 +2,10 @@
 //! representor, the eSwitch manager's queue pair of the same number, and
 //! each frame a representor sends goes out its vport.
 
-use dpu0::Top;
-use pci_host::{HOST, HOST_SIZE, pattern};
-use pcie_sim::rc::Port;
-use pcie_sim::testing::vfs;
-use virtio_pci::driver::net::Net;
+mod common;
 
-const HOST_FNS: usize = 3;
-const VPORTS: u16 = 1 + HOST_FNS as u16;
-const POSTED: usize = 4;
-
-/// The host's functions, and the eSwitch manager, vport v's representor
-/// its queue pair v; each queue pair started with `POSTED` receive buffers.
-struct Esw {
-    host: Vec<Net<Port<Top>>>,
-    ecpf: Net<Port<Top>>,
-}
-
-impl Esw {
-    fn new() -> Self {
-        let [host, ecpf]: [Port<Top>; 2] = vfs().try_into().unwrap();
-        // Each of the host's drivers has a share of its RAM.
-        let host = (0..HOST_FNS)
-            .map(|f| {
-                let ram = HOST + f as u64 * HOST_SIZE / HOST_FNS as u64;
-                let mut net = Net::new_in(host.function(f as u8), ram);
-                net.post(POSTED);
-                net
-            })
-            .collect();
-        let mut ecpf = Net::new(ecpf);
-        for v in 0..VPORTS {
-            ecpf.post_on(v, POSTED);
-        }
-        Self { host, ecpf }
-    }
-}
+use common::{Esw, HOST_FNS, POSTED, VPORTS};
+use pci_host::pattern;
 
 #[test]
 fn the_eswitch_manager_has_a_queue_pair_for_each_vport() {

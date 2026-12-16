@@ -36,6 +36,18 @@ module dpu0_fns #(
     output logic [2:0]  eth_tx_pair,
     input  logic        eth_tx_ready,
 
+    // The eSwitch manager's flow table registers (ecpf.rdl, TABLE), its
+    // function's, and their reset with it.
+    output logic        table_rst,
+    output logic        table_req,
+    output logic        table_req_is_wr,
+    output logic [6:0]  table_addr,
+    output logic [31:0] table_wr_data,
+    output logic [31:0] table_wr_biten,
+    input  logic        table_rd_ack,
+    input  logic [31:0] table_rd_data,
+    input  logic        table_wr_ack,
+
     output logic        busy
 );
 
@@ -95,14 +107,34 @@ module dpu0_fns #(
     assign hwif_in.ISR.CONFIG.hwclr = dev_reset[f]
 
   for (genvar f = 0; f < NF; f++) begin : g_fn
-    if (ECPF) begin : g_rep
+    if (ECPF) begin : g_mgr
       `DPU0_REGS(dpu0_ecpf_regs);
+      assign table_req              = hwif_out.TABLE.req;
+      assign table_req_is_wr        = hwif_out.TABLE.req_is_wr;
+      assign table_addr             = hwif_out.TABLE.addr;
+      assign table_wr_data          = hwif_out.TABLE.wr_data;
+      assign table_wr_biten         = hwif_out.TABLE.wr_biten;
+      assign hwif_in.TABLE.rd_ack   = table_rd_ack;
+      assign hwif_in.TABLE.rd_data  = table_rd_data;
+      assign hwif_in.TABLE.wr_ack   = table_wr_ack;
     end else begin : g_host
       `DPU0_REGS(dpu0_regs);
     end
   end
 
 `undef DPU0_REGS
+
+  if (ECPF && NF != 1) begin : g_check
+    $error("the eSwitch manager is one function: NF is %0d", NF);
+  end
+  if (!ECPF) begin : g_no_table
+    assign table_req       = 1'b0;
+    assign table_req_is_wr = 1'b0;
+    assign table_addr      = '0;
+    assign table_wr_data   = '0;
+    assign table_wr_biten  = '0;
+  end
+  assign table_rst = !rst_n || !fn_active[0] || dev_reset[0];
 
   logic                chain, op_ready, op_valid, op_write, fin, op_done, op_err;
   logic                rs_valid, ws_valid, ws_ready, net_busy;
@@ -150,6 +182,6 @@ module dpu0_fns #(
   );
 
   logic unused;
-  assign unused = ^{fn_active, eth_rx_ready};
+  assign unused = ^{fn_active, eth_rx_ready, table_rd_ack, table_rd_data, table_wr_ack};
 
 endmodule

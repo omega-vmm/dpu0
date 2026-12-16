@@ -19,6 +19,8 @@ sriov = { total-vfs = 2, vf-device-id = 0x1041 }
 # them. Its queues are on the virtio PCI transport; it is no virtio device.
 [link.ecpf]
 e2e = "dpu ecpf"
+# The DPU's OS: Ubuntu, as NVIDIA's is.
+os = "ubuntu"
 
 [link.ecpf.pcie]
 vendor-id = 0x1234

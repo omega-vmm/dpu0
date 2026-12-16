@@ -11,8 +11,19 @@
  * struct virtio_net_hdr; the device is no virtio device, so this driver
  * keeps the rings itself. Each chain is one descriptor; a receive buffer's
  * descriptor is its slot's, and a frame sent takes a free one.
+ *
+ * A tc flower rule on a representor's ingress, matching what of a frame
+ * the eSwitch's key holds and redirecting to another representor or
+ * dropping, goes in the eSwitch's flow table (ecpf.rdl, TABLE), to take
+ * the represented vport's frames from then on; a frame no rule takes still
+ * comes up its representor. The table's lowest numbered rule wins, so a
+ * rule goes between those of tc priorities before and after its own, and
+ * none moves: each keeps its counters.
  */
+#include <asm/unaligned.h>
+#include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/mutex.h>
 #include <linux/etherdevice.h>
 #include <linux/if_vlan.h>
 #include <linux/module.h>
@@ -20,8 +31,12 @@
 #include <linux/pci.h>
 #include <linux/virtio_pci_modern.h>
 #include <net/devlink.h>
+#include <net/flow_offload.h>
+#include <net/pkt_cls.h>
 #include <uapi/linux/virtio_config.h>
 #include <uapi/linux/virtio_pci.h>
+
+#include "gen/dpu0_ecpf_regs.h"
 
 #define DRV_NAME "dpu"
 
@@ -32,6 +47,23 @@
 #define DPU_HOST_CONTROLLER 1
 
 #define DESC_F_WRITE 2
+
+#define TABLE(field) offsetof(dpu0_ecpf_regs_t, TABLE.field)
+
+/* A frame's key, as the eSwitch parses it (dpu0_pkg). */
+#define KEY_LEN 32
+#define KEY_VPORT 0
+#define KEY_FLAGS 1
+#define KEY_IPV4 BIT(0)
+#define KEY_L4 BIT(1)
+#define KEY_DST_MAC 2
+#define KEY_SRC_MAC 8
+#define KEY_ETHERTYPE 14
+#define KEY_IP_PROTO 16
+#define KEY_IP_SRC 20
+#define KEY_IP_DST 24
+#define KEY_SRC_PORT 28
+#define KEY_DST_PORT 30
 
 struct dpu_desc {
 	__le64 addr;
@@ -98,12 +130,27 @@ struct dpu_port {
 	bool nd_registered;
 };
 
+/* A flow table entry's tc rule, and its counters as last reported. */
+struct dpu_rule {
+	bool used;
+	unsigned long cookie;
+	u32 prio;
+	u64 packets;
+	u64 bytes;
+	u64 lastused;
+};
+
 struct dpu {
 	struct pci_dev *pdev;
 	struct virtio_pci_modern_device mdev;
+	void __iomem *regs;
 	struct netdev_phys_item_id switch_id;
 	u16 nports;
 	struct dpu_port *ports[DPU_MAX_VPORTS];
+	/* The flow table's entries, under table_lock. */
+	struct mutex table_lock;
+	u16 entries;
+	struct dpu_rule *rules;
 };
 
 static struct device *dpu_dev(struct dpu_ring *r)
@@ -310,11 +357,327 @@ static int dpu_stop(struct net_device *ndev)
 	return 0;
 }
 
+static const struct net_device_ops dpu_netdev_ops;
+
+static void dpu_match(u8 *key, u8 *mask, unsigned int at, const void *value,
+		      const void *value_mask, size_t len)
+{
+	const u8 *v = value, *m = value_mask;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		key[at + i] = v[i] & m[i];
+		mask[at + i] = m[i];
+	}
+}
+
+static void dpu_match_flag(u8 *key, u8 *mask, u8 flag)
+{
+	key[KEY_FLAGS] |= flag;
+	mask[KEY_FLAGS] |= flag;
+}
+
+/* The key and mask of a frame from port's vport that `rule` matches. */
+static int dpu_flower_key(struct dpu_port *port, struct flow_rule *rule,
+			  u8 *key, u8 *mask, struct netlink_ext_ack *extack)
+{
+	const u64 known = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_PORTS);
+	bool ipv4 = false;
+	u8 proto = 0;
+
+	if (rule->match.dissector->used_keys & ~known) {
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches Ethernet addresses, the EtherType, IPv4 addresses and protocol, and TCP and UDP ports");
+		return -EOPNOTSUPP;
+	}
+	key[KEY_VPORT] = port->vport;
+	mask[KEY_VPORT] = 0xff;
+
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
+		struct flow_match_control m;
+
+		flow_rule_match_control(rule, &m);
+		if (m.mask->flags) {
+			NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches no fragment flags");
+			return -EOPNOTSUPP;
+		}
+	}
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
+		struct flow_match_basic m;
+
+		flow_rule_match_basic(rule, &m);
+		dpu_match(key, mask, KEY_ETHERTYPE, &m.key->n_proto,
+			  &m.mask->n_proto, sizeof(m.key->n_proto));
+		ipv4 = m.key->n_proto == htons(ETH_P_IP) &&
+		       m.mask->n_proto == htons(0xffff);
+		if (m.mask->ip_proto) {
+			if (!ipv4) {
+				NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches the protocol of IPv4 alone");
+				return -EOPNOTSUPP;
+			}
+			dpu_match_flag(key, mask, KEY_IPV4);
+			dpu_match(key, mask, KEY_IP_PROTO, &m.key->ip_proto,
+				  &m.mask->ip_proto, 1);
+			if (m.mask->ip_proto == 0xff)
+				proto = m.key->ip_proto;
+		}
+	}
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS)) {
+		struct flow_match_eth_addrs m;
+
+		flow_rule_match_eth_addrs(rule, &m);
+		dpu_match(key, mask, KEY_DST_MAC, m.key->dst, m.mask->dst, ETH_ALEN);
+		dpu_match(key, mask, KEY_SRC_MAC, m.key->src, m.mask->src, ETH_ALEN);
+	}
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS)) {
+		struct flow_match_ipv4_addrs m;
+
+		if (!ipv4) {
+			NL_SET_ERR_MSG_MOD(extack, "IPv4 addresses need protocol ip");
+			return -EOPNOTSUPP;
+		}
+		flow_rule_match_ipv4_addrs(rule, &m);
+		dpu_match_flag(key, mask, KEY_IPV4);
+		dpu_match(key, mask, KEY_IP_SRC, &m.key->src, &m.mask->src, 4);
+		dpu_match(key, mask, KEY_IP_DST, &m.key->dst, &m.mask->dst, 4);
+	}
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+		struct flow_match_ports m;
+
+		if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) {
+			NL_SET_ERR_MSG_MOD(extack, "ports need ip_proto tcp or udp");
+			return -EOPNOTSUPP;
+		}
+		flow_rule_match_ports(rule, &m);
+		dpu_match_flag(key, mask, KEY_L4);
+		dpu_match(key, mask, KEY_SRC_PORT, &m.key->src, &m.mask->src, 2);
+		dpu_match(key, mask, KEY_DST_PORT, &m.key->dst, &m.mask->dst, 2);
+	}
+	return 0;
+}
+
+/* The ACTION of `rule`: a redirect to a representor of the same eSwitch,
+ * or a drop.
+ */
+static int dpu_flower_action(struct dpu_port *port, struct flow_rule *rule,
+			     u32 *action, struct netlink_ext_ack *extack)
+{
+	const struct flow_action_entry *act;
+	struct dpu_port *to;
+
+	if (!flow_offload_has_one_action(&rule->action)) {
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch takes one action");
+		return -EOPNOTSUPP;
+	}
+	if (!flow_action_basic_hw_stats_check(&rule->action, extack))
+		return -EOPNOTSUPP;
+	act = &rule->action.entries[0];
+	switch (act->id) {
+	case FLOW_ACTION_DROP:
+		*action = DPU0_FLOW_TABLE__ACTION__VALID_bm |
+			  DPU0_FLOW_TABLE__ACTION__DROP_bm;
+		return 0;
+	case FLOW_ACTION_REDIRECT:
+		if (!act->dev || act->dev->netdev_ops != &dpu_netdev_ops)
+			break;
+		to = netdev_priv(act->dev);
+		if (to->dpu != port->dpu)
+			break;
+		*action = DPU0_FLOW_TABLE__ACTION__VALID_bm | to->vport;
+		return 0;
+	default:
+		break;
+	}
+	NL_SET_ERR_MSG_MOD(extack, "the eSwitch redirects to a representor of its own or drops");
+	return -EOPNOTSUPP;
+}
+
+static void dpu_table_write(struct dpu *dpu, u16 index, const u8 *key,
+			    const u8 *mask, u32 action)
+{
+	unsigned int i;
+
+	iowrite32(index, dpu->regs + TABLE(INDEX));
+	for (i = 0; i < KEY_LEN / 4; i++) {
+		iowrite32(get_unaligned_le32(key + 4 * i),
+			  dpu->regs + TABLE(KEY) + 4 * i);
+		iowrite32(get_unaligned_le32(mask + 4 * i),
+			  dpu->regs + TABLE(MASK) + 4 * i);
+	}
+	iowrite32(action, dpu->regs + TABLE(ACTION));
+	iowrite32(DPU0_FLOW_TABLE__COMMIT__COMMIT_bm, dpu->regs + TABLE(COMMIT));
+}
+
+static struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
+				      u16 *index)
+{
+	u16 i;
+
+	for (i = 0; i < dpu->entries; i++) {
+		if (dpu->rules[i].used && dpu->rules[i].cookie == cookie) {
+			*index = i;
+			return &dpu->rules[i];
+		}
+	}
+	return NULL;
+}
+
+/* A free entry after every rule of an earlier priority and before every
+ * rule of a later one.
+ */
+static int dpu_rule_place(struct dpu *dpu, u32 prio)
+{
+	int first = 0, last = dpu->entries - 1, i;
+
+	for (i = 0; i < dpu->entries; i++) {
+		struct dpu_rule *r = &dpu->rules[i];
+
+		if (r->used && r->prio < prio)
+			first = i + 1;
+		if (r->used && r->prio > prio && i <= last)
+			last = i - 1;
+	}
+	for (i = first; i <= last; i++)
+		if (!dpu->rules[i].used)
+			return i;
+	return -ENOSPC;
+}
+
+static int dpu_flower_replace(struct dpu_port *port, struct flow_cls_offload *f)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+	struct netlink_ext_ack *extack = f->common.extack;
+	u8 key[KEY_LEN] = {}, mask[KEY_LEN] = {};
+	struct dpu *dpu = port->dpu;
+	struct dpu_rule *r;
+	u32 action;
+	u16 index;
+	int err;
+
+	err = dpu_flower_key(port, rule, key, mask, extack);
+	if (err)
+		return err;
+	err = dpu_flower_action(port, rule, &action, extack);
+	if (err)
+		return err;
+
+	mutex_lock(&dpu->table_lock);
+	r = dpu_rule_find(dpu, f->cookie, &index);
+	if (!r) {
+		err = dpu_rule_place(dpu, f->common.prio);
+		if (err < 0) {
+			NL_SET_ERR_MSG_MOD(extack, "the eSwitch's flow table has no room for the rule");
+			goto out;
+		}
+		index = err;
+		r = &dpu->rules[index];
+	}
+	*r = (struct dpu_rule){
+		.used = true,
+		.cookie = f->cookie,
+		.prio = f->common.prio,
+		.lastused = jiffies,
+	};
+	dpu_table_write(dpu, index, key, mask, action);
+	err = 0;
+out:
+	mutex_unlock(&dpu->table_lock);
+	return err;
+}
+
+static int dpu_flower_destroy(struct dpu *dpu, struct flow_cls_offload *f)
+{
+	static const u8 none[KEY_LEN];
+	struct dpu_rule *r;
+	u16 index;
+
+	mutex_lock(&dpu->table_lock);
+	r = dpu_rule_find(dpu, f->cookie, &index);
+	if (r) {
+		dpu_table_write(dpu, index, none, none, 0);
+		r->used = false;
+	}
+	mutex_unlock(&dpu->table_lock);
+	return r ? 0 : -ENOENT;
+}
+
+static u64 dpu_read64(struct dpu *dpu, unsigned int lo, unsigned int hi)
+{
+	return ioread32(dpu->regs + lo) |
+	       (u64)ioread32(dpu->regs + hi) << 32;
+}
+
+static int dpu_flower_stats(struct dpu *dpu, struct flow_cls_offload *f)
+{
+	struct dpu_rule *r;
+	u64 packets, bytes;
+	u16 index;
+
+	mutex_lock(&dpu->table_lock);
+	r = dpu_rule_find(dpu, f->cookie, &index);
+	if (!r) {
+		mutex_unlock(&dpu->table_lock);
+		return -ENOENT;
+	}
+	iowrite32(index, dpu->regs + TABLE(INDEX));
+	iowrite32(DPU0_FLOW_TABLE__SNAPSHOT__SNAPSHOT_bm,
+		  dpu->regs + TABLE(SNAPSHOT));
+	packets = dpu_read64(dpu, TABLE(PACKETS_LO), TABLE(PACKETS_HI));
+	bytes = dpu_read64(dpu, TABLE(BYTES_LO), TABLE(BYTES_HI));
+	if (packets != r->packets)
+		r->lastused = jiffies;
+	flow_stats_update(&f->stats, bytes - r->bytes, packets - r->packets,
+			  0, r->lastused, FLOW_ACTION_HW_STATS_DELAYED);
+	r->packets = packets;
+	r->bytes = bytes;
+	mutex_unlock(&dpu->table_lock);
+	return 0;
+}
+
+static int dpu_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
+				 void *cb_priv)
+{
+	struct dpu_port *port = cb_priv;
+	struct flow_cls_offload *f = type_data;
+
+	if (type != TC_SETUP_CLSFLOWER ||
+	    !tc_cls_can_offload_and_chain0(port->ndev, &f->common))
+		return -EOPNOTSUPP;
+	switch (f->command) {
+	case FLOW_CLS_REPLACE:
+		return dpu_flower_replace(port, f);
+	case FLOW_CLS_DESTROY:
+		return dpu_flower_destroy(port->dpu, f);
+	case FLOW_CLS_STATS:
+		return dpu_flower_stats(port->dpu, f);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static LIST_HEAD(dpu_block_cb_list);
+
+static int dpu_setup_tc(struct net_device *ndev, enum tc_setup_type type,
+			void *type_data)
+{
+	struct dpu_port *port = netdev_priv(ndev);
+
+	if (type != TC_SETUP_BLOCK)
+		return -EOPNOTSUPP;
+	return flow_block_cb_setup_simple(type_data, &dpu_block_cb_list,
+					  dpu_setup_tc_block_cb, port, port,
+					  true);
+}
+
 static const struct net_device_ops dpu_netdev_ops = {
 	.ndo_open = dpu_open,
 	.ndo_stop = dpu_stop,
 	.ndo_start_xmit = dpu_xmit,
 	.ndo_get_stats64 = dev_get_tstats64,
+	.ndo_setup_tc = dpu_setup_tc,
 	.ndo_set_mac_address = eth_mac_addr,
 	.ndo_validate_addr = eth_validate_addr,
 };
@@ -408,6 +771,8 @@ static int dpu_port_init(struct dpu *dpu, u16 vport)
 	SET_NETDEV_DEV(ndev, &dpu->pdev->dev);
 	ndev->netdev_ops = &dpu_netdev_ops;
 	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+	ndev->hw_features |= NETIF_F_HW_TC;
+	ndev->features |= NETIF_F_HW_TC;
 	eth_hw_addr_random(ndev);
 
 	port = netdev_priv(ndev);
@@ -492,6 +857,10 @@ static void dpu_teardown(struct dpu *dpu)
 		free_netdev(port->ndev);
 	}
 	pci_free_irq_vectors(pdev);
+	kfree(dpu->rules);
+	if (dpu->regs)
+		pci_iounmap(pdev, dpu->regs);
+	mutex_destroy(&dpu->table_lock);
 	if (dpu->mdev.common)
 		vp_modern_remove(&dpu->mdev);
 	pci_disable_device(pdev);
@@ -567,6 +936,7 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -ENOMEM;
 	dpu = devlink_priv(devlink);
 	dpu->pdev = pdev;
+	mutex_init(&dpu->table_lock);
 	pci_set_drvdata(pdev, dpu);
 
 	err = pci_enable_device(pdev);
@@ -589,6 +959,20 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 				    PCI_IRQ_MSIX);
 	if (err < 0)
 		goto err;
+
+	/* The flow table, which the reset emptied. */
+	dpu->regs = pci_iomap(pdev, 0, 0);
+	if (!dpu->regs) {
+		err = -ENOMEM;
+		goto err;
+	}
+	dpu->entries = FIELD_GET(DPU0_FLOW_TABLE__INFO__ENTRIES_bm,
+				 ioread32(dpu->regs + TABLE(INFO)));
+	dpu->rules = kcalloc(dpu->entries, sizeof(*dpu->rules), GFP_KERNEL);
+	if (!dpu->rules) {
+		err = -ENOMEM;
+		goto err;
+	}
 
 	/* What tells the eSwitch from another's. */
 	switch_id = (u64)pci_domain_nr(pdev->bus) << 16 | pci_dev_id(pdev);
