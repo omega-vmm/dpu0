@@ -21,7 +21,16 @@
  * or dropping, goes in the eSwitch's flow table by a command on the controlq
  * (dpu0_ctrl), to take the represented vport's frames from then on; a frame
  * no rule takes still comes up its representor. The controlq is polled: a
- * command waits for the one before it under table_lock. The table's lowest numbered rule wins, so a
+ * command waits for the one before it under table_lock.
+ *
+ * Conntrack goes as a BlueField's: a rule in chain 0 whose action is ct
+ * and a goto, and rules in that chain matching ct_state, go in the flow
+ * table, and the ct rule binds the eSwitch to the zone's flowtable, whose
+ * connections, once established, go in the connection table, each
+ * direction an entry. A frame without its connection takes the slow path
+ * whole, and tc runs it from chain 0 in software. A zone's flowtable is
+ * bound and unbound under ct_lock, never under table_lock, which its
+ * callbacks take under the flowtable's own lock. The table's lowest numbered rule wins, so a
  * rule goes between those of tc priorities before and after its own, and
  * none moves: each keeps its counters.
  */
@@ -38,7 +47,9 @@
 #include <linux/virtio_pci_modern.h>
 #include <net/devlink.h>
 #include <net/flow_offload.h>
+#include <net/netfilter/nf_flow_table.h>
 #include <net/pkt_cls.h>
+#include <net/tcp.h>
 #include <uapi/linux/virtio_config.h>
 #include <uapi/linux/virtio_net.h>
 #include <uapi/linux/virtio_pci.h>
@@ -77,6 +88,11 @@
 #define KEY_SRC_MAC 8
 #define KEY_ETHERTYPE 14
 #define KEY_IP_PROTO 16
+#define KEY_CHAIN 17
+#define KEY_CT 18
+#define KEY_CT_TRK BIT(0)
+#define KEY_CT_EST BIT(1)
+#define KEY_CT_RPL BIT(2)
 #define KEY_IP_SRC 20
 #define KEY_IP_DST 24
 #define KEY_SRC_PORT 28
@@ -84,24 +100,30 @@
 
 /* A command on the controlq, and the result of one that has one (dpu0_ctrl). */
 #define DPU_CLASS_TABLE 0
-#define DPU_TABLE_SET 0
-#define DPU_TABLE_DEL 1
-#define DPU_TABLE_READ 2
+#define DPU_CLASS_CT 1
+#define DPU_SET 0
+#define DPU_DEL 1
+#define DPU_READ 2
 #define DPU_ACTION_FORWARD 0
 #define DPU_ACTION_DROP 1
+#define DPU_ACTION_CT 2
+#define DPU_CONN_REPLY BIT(0)
 
 struct dpu_cmd {
 	u8 class;
 	u8 command;
 	__le16 entry;
+	/* A rule's action, or a connection's flags. */
 	u8 action;
-	u8 reserved;
+	u8 chain;
+	/* ACTION_FORWARD's vports, or ACTION_CT's or a connection's zone. */
 	__le16 vports;
 	u8 key[KEY_LEN];
 	u8 mask[KEY_LEN];
 } __packed;
 
 #define DPU_CMD_HEAD offsetof(struct dpu_cmd, action)
+#define DPU_CONN_LEN offsetof(struct dpu_cmd, mask)
 
 struct dpu_counters {
 	__le64 packets;
@@ -190,9 +212,31 @@ struct dpu_rule {
 	u8 key[KEY_LEN];
 	u8 mask[KEY_LEN];
 	u8 action;
+	u8 chain;
 	u16 vports;
+	/* The zone a ct rule binds the eSwitch to. */
+	struct dpu_ct_zone *zone;
 	u64 carried_packets;
 	u64 carried_bytes;
+	u64 reported_packets;
+	u64 reported_bytes;
+	u64 lastused;
+};
+
+/* A conntrack zone's flowtable, bound while ct rules of it are offloaded. */
+struct dpu_ct_zone {
+	struct list_head list;
+	struct dpu *dpu;
+	struct nf_flowtable *ft;
+	u16 zone;
+	unsigned int rules;
+};
+
+/* A connection's direction in the connection table. */
+struct dpu_conn {
+	bool used;
+	unsigned long cookie;
+	struct dpu_ct_zone *zone;
 	u64 reported_packets;
 	u64 reported_bytes;
 	u64 lastused;
@@ -211,10 +255,15 @@ struct dpu {
 	struct dpu_ring tx;
 	u16 nports;
 	struct dpu_port **ports;
-	/* The flow table's entries and the controlq, under table_lock. */
+	/* The tables' entries and the controlq, under table_lock. */
 	struct mutex table_lock;
 	u16 entries;
 	struct dpu_rule *rules;
+	u16 nconns;
+	struct dpu_conn *conns;
+	/* The zones bound, under ct_lock. */
+	struct mutex ct_lock;
+	struct list_head zones;
 	struct dpu_ring ctrl;
 	struct dpu_ctrl_buf *ctrl_buf;
 	dma_addr_t ctrl_dma;
@@ -493,24 +542,74 @@ static void dpu_match_flag(u8 *key, u8 *mask, u8 flag)
 }
 
 /* The key and mask of a frame from port's vport that `rule` matches. */
+/* The connection state of key byte KEY_CT of tc flower's ct_state flags. */
+static u8 dpu_ct_state(u16 flags)
+{
+	return (flags & TCA_FLOWER_KEY_CT_FLAGS_TRACKED ? KEY_CT_TRK : 0) |
+	       (flags & TCA_FLOWER_KEY_CT_FLAGS_ESTABLISHED ? KEY_CT_EST : 0) |
+	       (flags & TCA_FLOWER_KEY_CT_FLAGS_REPLY ? KEY_CT_RPL : 0);
+}
+
+/* The key's connection state of what `rule` matches of conntrack. A
+ * connection the eSwitch takes a frame by is established, neither new,
+ * related nor invalid, so a rule may only match those clear.
+ */
+static int dpu_flower_ct(struct flow_rule *rule, u8 *key, u8 *mask,
+			 struct netlink_ext_ack *extack)
+{
+	const u16 known = TCA_FLOWER_KEY_CT_FLAGS_TRACKED |
+			  TCA_FLOWER_KEY_CT_FLAGS_ESTABLISHED |
+			  TCA_FLOWER_KEY_CT_FLAGS_REPLY;
+	const u16 clear = TCA_FLOWER_KEY_CT_FLAGS_NEW |
+			  TCA_FLOWER_KEY_CT_FLAGS_RELATED |
+			  TCA_FLOWER_KEY_CT_FLAGS_INVALID;
+	struct flow_match_ct m;
+
+	flow_rule_match_ct(rule, &m);
+	if (m.mask->ct_state & ~(known | clear) ||
+	    m.key->ct_state & m.mask->ct_state & clear || m.mask->ct_zone ||
+	    m.mask->ct_mark ||
+	    memchr_inv(m.mask->ct_labels, 0, sizeof(m.mask->ct_labels))) {
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches ct_state's trk, est and rpl, and new, rel and inv clear");
+		return -EOPNOTSUPP;
+	}
+	key[KEY_CT] = dpu_ct_state(m.key->ct_state & m.mask->ct_state);
+	mask[KEY_CT] = dpu_ct_state(m.mask->ct_state);
+	return 0;
+}
+
 static int dpu_flower_key(struct dpu_port *port, struct flow_rule *rule,
-			  u8 *key, u8 *mask, struct netlink_ext_ack *extack)
+			  u32 chain, u8 *key, u8 *mask,
+			  struct netlink_ext_ack *extack)
 {
 	const u64 known = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
 			  BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
 			  BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS) |
 			  BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
 			  BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
-			  BIT_ULL(FLOW_DISSECTOR_KEY_ARP);
+			  BIT_ULL(FLOW_DISSECTOR_KEY_ARP) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_CT);
 	bool ipv4 = false;
 	u8 proto = 0;
 
 	if (rule->match.dissector->used_keys & ~known) {
-		NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches Ethernet addresses, the EtherType, IPv4 addresses, protocol and fragment flags, TCP and UDP ports, and ARP's opcode and IPv4 addresses");
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch matches Ethernet addresses, the EtherType, IPv4 addresses, protocol and fragment flags, TCP and UDP ports, ARP's opcode and IPv4 addresses, and ct_state");
+		return -EOPNOTSUPP;
+	}
+	if (chain > U8_MAX) {
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch has chains 0 to 255");
 		return -EOPNOTSUPP;
 	}
 	key[KEY_VPORT] = port->vport;
 	mask[KEY_VPORT] = 0xff;
+	key[KEY_CHAIN] = chain;
+	mask[KEY_CHAIN] = 0xff;
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CT)) {
+		int err = dpu_flower_ct(rule, key, mask, extack);
+
+		if (err)
+			return err;
+	}
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
 		struct flow_match_basic m;
@@ -622,18 +721,33 @@ static struct dpu_port *dpu_action_port(struct dpu_port *port,
 	return to->dpu == port->dpu ? to : NULL;
 }
 
-/* The action of `rule` for `r`: a drop, or a copy to each representor of
- * the same eSwitch it mirrors to and one to that it redirects to, last.
+/* The action of `rule` for `r`: ct in a zone, without commit, NAT or
+ * clear, and a goto, its zone's flowtable `ft`; a drop; or a copy to each
+ * representor of the same eSwitch it mirrors to and one to that it
+ * redirects to, last.
  */
 static int dpu_flower_action(struct dpu_port *port, struct flow_rule *rule,
-			     struct dpu_rule *r, struct netlink_ext_ack *extack)
+			     struct dpu_rule *r, struct nf_flowtable **ft,
+			     struct netlink_ext_ack *extack)
 {
-	const struct flow_action_entry *act;
+	const struct flow_action_entry *act = rule->action.entries;
 	struct dpu_port *to;
 	int i;
 
 	if (!flow_action_basic_hw_stats_check(&rule->action, extack))
 		return -EOPNOTSUPP;
+	if (rule->action.num_entries == 2 && act[0].id == FLOW_ACTION_CT &&
+	    act[1].id == FLOW_ACTION_GOTO) {
+		if (act[0].ct.action || act[1].chain_index > U8_MAX) {
+			NL_SET_ERR_MSG_MOD(extack, "the eSwitch looks connections up, without commit, NAT or clear, then goes to chains 0 to 255");
+			return -EOPNOTSUPP;
+		}
+		r->action = DPU_ACTION_CT;
+		r->chain = act[1].chain_index;
+		r->vports = act[0].ct.zone;
+		*ft = act[0].ct.flow_table;
+		return 0;
+	}
 	if (flow_offload_has_one_action(&rule->action) &&
 	    rule->action.entries[0].id == FLOW_ACTION_DROP) {
 		r->action = DPU_ACTION_DROP;
@@ -655,7 +769,7 @@ static int dpu_flower_action(struct dpu_port *port, struct flow_rule *rule,
 	return 0;
 
 unsupported:
-	NL_SET_ERR_MSG_MOD(extack, "the eSwitch mirrors and then redirects to representors of its own, or drops");
+	NL_SET_ERR_MSG_MOD(extack, "the eSwitch mirrors and then redirects to representors of its own, drops, or looks connections up");
 	return -EOPNOTSUPP;
 }
 
@@ -688,13 +802,14 @@ static int dpu_ctrl(struct dpu *dpu, size_t in, size_t out)
 	return 0;
 }
 
-/* The head of a command on entry `index`. */
-static struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 command, u16 index)
+/* The head of a command on entry `index` of the table of `class`. */
+static struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 class, u8 command,
+			       u16 index)
 {
 	struct dpu_cmd *c = &dpu->ctrl_buf->cmd;
 
 	memset(c, 0, sizeof(*c));
-	c->class = DPU_CLASS_TABLE;
+	c->class = class;
 	c->command = command;
 	c->entry = cpu_to_le16(index);
 	return c;
@@ -703,29 +818,30 @@ static struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 command, u16 index)
 static int dpu_table_write(struct dpu *dpu, u16 index,
 			   const struct dpu_rule *r)
 {
-	struct dpu_cmd *c = dpu_cmd(dpu, DPU_TABLE_SET, index);
+	struct dpu_cmd *c = dpu_cmd(dpu, DPU_CLASS_TABLE, DPU_SET, index);
 
 	c->action = r->action;
+	c->chain = r->chain;
 	c->vports = cpu_to_le16(r->vports);
 	memcpy(c->key, r->key, KEY_LEN);
 	memcpy(c->mask, r->mask, KEY_LEN);
 	return dpu_ctrl(dpu, sizeof(*c), 0);
 }
 
-static int dpu_table_clear(struct dpu *dpu, u16 index)
+static int dpu_clear(struct dpu *dpu, u8 class, u16 index)
 {
-	dpu_cmd(dpu, DPU_TABLE_DEL, index);
+	dpu_cmd(dpu, class, DPU_DEL, index);
 	return dpu_ctrl(dpu, DPU_CMD_HEAD, 0);
 }
 
-/* The counts of entry `index`, and of the rule there, which they add to. */
-static int dpu_table_counts(struct dpu *dpu, u16 index, u64 *packets,
-			    u64 *bytes)
+/* The counts of entry `index` of the table of `class`. */
+static int dpu_counts(struct dpu *dpu, u8 class, u16 index, u64 *packets,
+		      u64 *bytes)
 {
 	struct dpu_counters *c = &dpu->ctrl_buf->counters;
 	int err;
 
-	dpu_cmd(dpu, DPU_TABLE_READ, index);
+	dpu_cmd(dpu, class, DPU_READ, index);
 	err = dpu_ctrl(dpu, DPU_CMD_HEAD, sizeof(*c));
 	if (err)
 		return err;
@@ -744,8 +860,8 @@ static int dpu_rule_move(struct dpu *dpu, u16 from, u16 to)
 	int err;
 
 	err = dpu_table_write(dpu, to, r) ?:
-	      dpu_table_counts(dpu, from, &packets, &bytes) ?:
-	      dpu_table_clear(dpu, from);
+	      dpu_counts(dpu, DPU_CLASS_TABLE, from, &packets, &bytes) ?:
+	      dpu_clear(dpu, DPU_CLASS_TABLE, from);
 	if (err)
 		return err;
 	r->carried_packets += packets;
@@ -812,6 +928,262 @@ static int dpu_rule_place(struct dpu *dpu, u32 prio)
 	return -ENOSPC;
 }
 
+/* Whether `ifindex` is a representor's of the eSwitch. */
+static bool dpu_is_port(struct dpu *dpu, int ifindex)
+{
+	u16 v;
+
+	for (v = 0; v < dpu->nports; v++)
+		if (dpu->ports[v]->ndev->ifindex == ifindex)
+			return true;
+	return false;
+}
+
+/* The key of the direction of a connection `rule` matches, as the
+ * flowtable offloads one (nf_flow_rule_match): IPv4 TCP or UDP from a
+ * representor, TCP's FIN, RST or SYN clear, which the eSwitch leaves to
+ * software.
+ */
+static int dpu_conn_key(struct dpu *dpu, struct flow_rule *rule, u8 *key)
+{
+	const u64 known = BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
+			  BIT_ULL(FLOW_DISSECTOR_KEY_TCP);
+	struct flow_match_ipv4_addrs addrs;
+	struct flow_match_ports ports;
+	struct flow_match_basic basic;
+	struct flow_match_meta meta;
+
+	if (rule->match.dissector->used_keys & ~known ||
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META) ||
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+		return -EOPNOTSUPP;
+	flow_rule_match_meta(rule, &meta);
+	flow_rule_match_basic(rule, &basic);
+	flow_rule_match_ipv4_addrs(rule, &addrs);
+	flow_rule_match_ports(rule, &ports);
+	if (!dpu_is_port(dpu, meta.key->ingress_ifindex) ||
+	    basic.key->n_proto != htons(ETH_P_IP) ||
+	    (basic.key->ip_proto != IPPROTO_TCP &&
+	     basic.key->ip_proto != IPPROTO_UDP) ||
+	    basic.mask->ip_proto != U8_MAX || addrs.mask->src != U32_MAX ||
+	    addrs.mask->dst != U32_MAX || ports.mask->src != U16_MAX ||
+	    ports.mask->dst != U16_MAX)
+		return -EOPNOTSUPP;
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_TCP)) {
+		const u16 ctl = TCPHDR_FIN | TCPHDR_SYN | TCPHDR_RST;
+		struct flow_match_tcp m;
+		u16 mask;
+
+		flow_rule_match_tcp(rule, &m);
+		mask = be16_to_cpu(m.mask->flags);
+		if (be16_to_cpu(m.key->flags) & mask || mask & ~ctl)
+			return -EOPNOTSUPP;
+	}
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
+		struct flow_match_control m;
+
+		flow_rule_match_control(rule, &m);
+		if (m.mask->flags)
+			return -EOPNOTSUPP;
+	}
+	key[KEY_IP_PROTO] = basic.key->ip_proto;
+	memcpy(key + KEY_IP_SRC, &addrs.key->src, 4);
+	memcpy(key + KEY_IP_DST, &addrs.key->dst, 4);
+	memcpy(key + KEY_SRC_PORT, &ports.key->src, 2);
+	memcpy(key + KEY_DST_PORT, &ports.key->dst, 2);
+	return 0;
+}
+
+/* Whether `rule` is the reply's direction: its one action, the
+ * connection's metadata, which the eSwitch keeps none of but its direction.
+ */
+static int dpu_conn_reply(struct flow_rule *rule, bool *reply)
+{
+	const struct flow_action_entry *act = rule->action.entries;
+
+	if (rule->action.num_entries != 1 || act->id != FLOW_ACTION_CT_METADATA)
+		return -EOPNOTSUPP;
+	*reply = !act->ct_metadata.orig_dir;
+	return 0;
+}
+
+static struct dpu_conn *dpu_conn_find(struct dpu *dpu, unsigned long cookie,
+				      u16 *index)
+{
+	u16 i;
+
+	for (i = 0; i < dpu->nconns; i++) {
+		if (dpu->conns[i].used && dpu->conns[i].cookie == cookie) {
+			*index = i;
+			return &dpu->conns[i];
+		}
+	}
+	return NULL;
+}
+
+static int dpu_conn_replace(struct dpu_ct_zone *z, struct flow_cls_offload *f)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+	struct dpu *dpu = z->dpu;
+	u8 key[KEY_LEN] = {};
+	struct dpu_cmd *c;
+	bool reply;
+	u16 index;
+	int err;
+
+	err = dpu_conn_key(dpu, rule, key) ?: dpu_conn_reply(rule, &reply);
+	if (err)
+		return err;
+	mutex_lock(&dpu->table_lock);
+	if (!dpu_conn_find(dpu, f->cookie, &index)) {
+		for (index = 0; index < dpu->nconns; index++)
+			if (!dpu->conns[index].used)
+				break;
+		err = index < dpu->nconns ? 0 : -ENOSPC;
+	}
+	if (!err) {
+		c = dpu_cmd(dpu, DPU_CLASS_CT, DPU_SET, index);
+		c->action = reply ? DPU_CONN_REPLY : 0;
+		c->vports = cpu_to_le16(z->zone);
+		memcpy(c->key, key, KEY_LEN);
+		err = dpu_ctrl(dpu, DPU_CONN_LEN, 0);
+	}
+	if (!err)
+		dpu->conns[index] = (struct dpu_conn){
+			.used = true,
+			.cookie = f->cookie,
+			.zone = z,
+			.lastused = jiffies,
+		};
+	mutex_unlock(&dpu->table_lock);
+	return err;
+}
+
+static int dpu_conn_destroy(struct dpu *dpu, struct flow_cls_offload *f)
+{
+	struct dpu_conn *c;
+	int err = -ENOENT;
+	u16 index;
+
+	mutex_lock(&dpu->table_lock);
+	c = dpu_conn_find(dpu, f->cookie, &index);
+	if (c)
+		err = dpu_clear(dpu, DPU_CLASS_CT, index);
+	if (!err)
+		c->used = false;
+	mutex_unlock(&dpu->table_lock);
+	return err;
+}
+
+static int dpu_conn_stats(struct dpu *dpu, struct flow_cls_offload *f)
+{
+	u64 packets, bytes;
+	struct dpu_conn *c;
+	u16 index;
+	int err;
+
+	mutex_lock(&dpu->table_lock);
+	c = dpu_conn_find(dpu, f->cookie, &index);
+	err = c ? dpu_counts(dpu, DPU_CLASS_CT, index, &packets, &bytes) : -ENOENT;
+	if (!err) {
+		if (packets != c->reported_packets)
+			c->lastused = jiffies;
+		flow_stats_update(&f->stats, bytes - c->reported_bytes,
+				  packets - c->reported_packets, 0, c->lastused,
+				  FLOW_ACTION_HW_STATS_DELAYED);
+		c->reported_packets = packets;
+		c->reported_bytes = bytes;
+	}
+	mutex_unlock(&dpu->table_lock);
+	return err;
+}
+
+/* A zone's flowtable's offload of a direction of its connections. */
+static int dpu_ct_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
+{
+	struct flow_cls_offload *f = type_data;
+	struct dpu_ct_zone *z = cb_priv;
+
+	if (type != TC_SETUP_CLSFLOWER)
+		return -EOPNOTSUPP;
+	switch (f->command) {
+	case FLOW_CLS_REPLACE:
+		return dpu_conn_replace(z, f);
+	case FLOW_CLS_DESTROY:
+		return dpu_conn_destroy(z->dpu, f);
+	case FLOW_CLS_STATS:
+		return dpu_conn_stats(z->dpu, f);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+/* Zone `zone`'s flowtable `ft`, bound for one more ct rule. */
+static struct dpu_ct_zone *dpu_ct_zone_get(struct dpu *dpu,
+					   struct nf_flowtable *ft, u16 zone)
+{
+	struct dpu_ct_zone *z;
+	int err;
+
+	mutex_lock(&dpu->ct_lock);
+	list_for_each_entry(z, &dpu->zones, list) {
+		if (z->ft == ft) {
+			z->rules++;
+			goto out;
+		}
+	}
+	z = kzalloc(sizeof(*z), GFP_KERNEL);
+	if (!z) {
+		z = ERR_PTR(-ENOMEM);
+		goto out;
+	}
+	*z = (struct dpu_ct_zone){ .dpu = dpu, .ft = ft, .zone = zone, .rules = 1 };
+	err = nf_flow_table_offload_add_cb(ft, dpu_ct_cb, z);
+	if (err) {
+		kfree(z);
+		z = ERR_PTR(err);
+		goto out;
+	}
+	list_add(&z->list, &dpu->zones);
+out:
+	mutex_unlock(&dpu->ct_lock);
+	return z;
+}
+
+/* Lets go of `z` for a ct rule: with the last, unbinds its flowtable and
+ * takes its connections out of the connection table.
+ */
+static void dpu_ct_zone_put(struct dpu *dpu, struct dpu_ct_zone *z)
+{
+	u16 i;
+
+	if (!z)
+		return;
+	mutex_lock(&dpu->ct_lock);
+	if (--z->rules) {
+		mutex_unlock(&dpu->ct_lock);
+		return;
+	}
+	list_del(&z->list);
+	nf_flow_table_offload_del_cb(z->ft, dpu_ct_cb, z);
+	mutex_lock(&dpu->table_lock);
+	for (i = 0; i < dpu->nconns; i++) {
+		if (dpu->conns[i].used && dpu->conns[i].zone == z) {
+			dpu_clear(dpu, DPU_CLASS_CT, i);
+			dpu->conns[i].used = false;
+		}
+	}
+	mutex_unlock(&dpu->table_lock);
+	mutex_unlock(&dpu->ct_lock);
+	kfree(z);
+}
+
 static int dpu_flower_replace(struct dpu_port *port, struct flow_cls_offload *f)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
@@ -823,18 +1195,30 @@ static int dpu_flower_replace(struct dpu_port *port, struct flow_cls_offload *f)
 		.prio = f->common.prio,
 		.lastused = jiffies,
 	};
+	struct dpu_ct_zone *old = NULL;
+	struct nf_flowtable *ft = NULL;
+	struct dpu_rule *r;
 	u16 index;
 	int err;
 
-	err = dpu_flower_key(port, rule, new.key, new.mask, extack);
+	err = dpu_flower_key(port, rule, f->common.chain_index, new.key,
+			     new.mask, extack);
 	if (err)
 		return err;
-	err = dpu_flower_action(port, rule, &new, extack);
+	err = dpu_flower_action(port, rule, &new, &ft, extack);
 	if (err)
 		return err;
+	if (ft) {
+		new.zone = dpu_ct_zone_get(dpu, ft, new.vports);
+		if (IS_ERR(new.zone))
+			return PTR_ERR(new.zone);
+	}
 
 	mutex_lock(&dpu->table_lock);
-	if (!dpu_rule_find(dpu, f->cookie, &index)) {
+	r = dpu_rule_find(dpu, f->cookie, &index);
+	if (r) {
+		old = r->zone;
+	} else {
 		err = dpu_rule_place(dpu, f->common.prio);
 		if (err == -ENOSPC)
 			NL_SET_ERR_MSG_MOD(extack, "the eSwitch's flow table has no room for the rule");
@@ -847,11 +1231,13 @@ static int dpu_flower_replace(struct dpu_port *port, struct flow_cls_offload *f)
 		dpu->rules[index] = new;
 out:
 	mutex_unlock(&dpu->table_lock);
+	dpu_ct_zone_put(dpu, err ? new.zone : old);
 	return err;
 }
 
 static int dpu_flower_destroy(struct dpu *dpu, struct flow_cls_offload *f)
 {
+	struct dpu_ct_zone *zone = NULL;
 	struct dpu_rule *r;
 	int err = -ENOENT;
 	u16 index;
@@ -859,10 +1245,13 @@ static int dpu_flower_destroy(struct dpu *dpu, struct flow_cls_offload *f)
 	mutex_lock(&dpu->table_lock);
 	r = dpu_rule_find(dpu, f->cookie, &index);
 	if (r)
-		err = dpu_table_clear(dpu, index);
-	if (!err)
+		err = dpu_clear(dpu, DPU_CLASS_TABLE, index);
+	if (!err) {
 		r->used = false;
+		zone = r->zone;
+	}
 	mutex_unlock(&dpu->table_lock);
+	dpu_ct_zone_put(dpu, zone);
 	return err;
 }
 
@@ -875,7 +1264,7 @@ static int dpu_flower_stats(struct dpu *dpu, struct flow_cls_offload *f)
 
 	mutex_lock(&dpu->table_lock);
 	r = dpu_rule_find(dpu, f->cookie, &index);
-	err = r ? dpu_table_counts(dpu, index, &packets, &bytes) : -ENOENT;
+	err = r ? dpu_counts(dpu, DPU_CLASS_TABLE, index, &packets, &bytes) : -ENOENT;
 	if (err) {
 		mutex_unlock(&dpu->table_lock);
 		return err;
@@ -900,7 +1289,7 @@ static int dpu_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 	struct flow_cls_offload *f = type_data;
 
 	if (type != TC_SETUP_CLSFLOWER ||
-	    !tc_cls_can_offload_and_chain0(port->ndev, &f->common))
+	    !tc_can_offload_extack(port->ndev, f->common.extack))
 		return -EOPNOTSUPP;
 	switch (f->command) {
 	case FLOW_CLS_REPLACE:
@@ -1134,9 +1523,12 @@ static void dpu_teardown(struct dpu *dpu)
 			free_netdev(dpu->ports[v]->ndev);
 	kfree(dpu->ports);
 	pci_free_irq_vectors(pdev);
+	kfree(dpu->conns);
 	kfree(dpu->rules);
 	if (dpu->regs)
 		pci_iounmap(pdev, dpu->regs);
+	WARN_ON(!list_empty(&dpu->zones));
+	mutex_destroy(&dpu->ct_lock);
 	mutex_destroy(&dpu->table_lock);
 	if (dpu->mdev.common)
 		vp_modern_remove(&dpu->mdev);
@@ -1208,6 +1600,8 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dpu = devlink_priv(devlink);
 	dpu->pdev = pdev;
 	mutex_init(&dpu->table_lock);
+	mutex_init(&dpu->ct_lock);
+	INIT_LIST_HEAD(&dpu->zones);
 	pci_set_drvdata(pdev, dpu);
 
 	err = pci_enable_device(pdev);
@@ -1239,10 +1633,13 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dpu->entries = FIELD_GET(DPU0_ECPF_REGS__ENTRIES__ENTRIES_bm,
 				 ioread32(dpu->regs + REG(ENTRIES)));
 	dpu->rules = kcalloc(dpu->entries, sizeof(*dpu->rules), GFP_KERNEL);
+	dpu->nconns = FIELD_GET(DPU0_ECPF_REGS__CONNS__CONNS_bm,
+				ioread32(dpu->regs + REG(CONNS)));
+	dpu->conns = kcalloc(dpu->nconns, sizeof(*dpu->conns), GFP_KERNEL);
 	dpu->nports = FIELD_GET(DPU0_ECPF_REGS__VPORTS__VPORTS_bm,
 				ioread32(dpu->regs + REG(VPORTS)));
 	dpu->ports = kcalloc(dpu->nports, sizeof(*dpu->ports), GFP_KERNEL);
-	if (!dpu->rules || !dpu->ports) {
+	if (!dpu->rules || !dpu->conns || !dpu->ports) {
 		err = -ENOMEM;
 		goto err;
 	}

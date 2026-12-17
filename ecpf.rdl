@@ -14,4 +14,8 @@ addrmap dpu0_ecpf_regs {
         desc = "The flow table's entries.";
         field { sw = r; hw = w; } ENTRIES[15:0];
     } ENTRIES @ 0x4c;
+    reg {
+        desc = "The connection table's connections.";
+        field { sw = r; hw = w; } CONNS[15:0];
+    } CONNS @ 0x50;
 };

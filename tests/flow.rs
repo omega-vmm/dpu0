@@ -288,9 +288,10 @@ fn udp(dst: [u8; 4], port: u16) -> Vec<u8> {
 }
 
 #[test]
-fn the_table_has_its_size() {
+fn the_tables_have_their_sizes() {
     let mut esw = Esw::new();
     assert_eq!(esw.reg(ENTRIES), 16);
+    assert_eq!(esw.reg(CONNS), 32);
 }
 
 #[test]

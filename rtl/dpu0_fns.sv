@@ -64,6 +64,7 @@ module dpu0_fns
       `VIRTIO_PCI_REGS(dpu0_ecpf_regs, f);
       assign hwif_in.VPORTS.VPORTS.next   = 16'(VPORTS);
       assign hwif_in.ENTRIES.ENTRIES.next = 16'(ENTRIES);
+      assign hwif_in.CONNS.CONNS.next     = 16'(CONNS);
     end else begin : g_host
       `VIRTIO_PCI_REGS(dpu0_regs, f);
     end
