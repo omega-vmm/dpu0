@@ -78,12 +78,10 @@ module dpu0 #(
   logic [31:0]        cpu_rx_tag, cpu_tx_tag;
   logic               host_busy, cpu_busy;
 
-  // The flow table's commands, from the eSwitch manager.
-  logic             table_rst, table_set, table_del;
-  logic [IDX_W-1:0] table_entry;
-  logic [KEY_W-1:0] table_key, table_mask;
-  action_t          table_action;
-  logic [63:0]      table_packets, table_bytes;
+  // The eSwitch manager's commands to the eSwitch's tables.
+  logic        table_rst;
+  cmd_t        cmd;
+  logic [63:0] cmd_packets, cmd_bytes;
 
   dpu0_fns #(
       .ECPF     (1'b0),
@@ -107,15 +105,10 @@ module dpu0 #(
       /* verilator lint_off PINCONNECTEMPTY */
       .eth_tx_tag   (),
       .table_rst    (),
-      .table_set    (),
-      .table_del    (),
-      .table_entry  (),
-      .table_key    (),
-      .table_mask   (),
-      .table_action (),
+      .cmd          (),
       /* verilator lint_on PINCONNECTEMPTY */
-      .table_packets('0),
-      .table_bytes  ('0),
+      .cmd_packets  ('0),
+      .cmd_bytes    ('0),
       .busy         (host_busy)
   );
 
@@ -142,14 +135,9 @@ module dpu0 #(
       .eth_tx_pair (),
       /* verilator lint_on PINCONNECTEMPTY */
       .table_rst,
-      .table_set,
-      .table_del,
-      .table_entry,
-      .table_key,
-      .table_mask,
-      .table_action,
-      .table_packets,
-      .table_bytes,
+      .cmd,
+      .cmd_packets,
+      .cmd_bytes,
       .busy        (cpu_busy)
   );
 

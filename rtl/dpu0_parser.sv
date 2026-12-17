@@ -1,13 +1,15 @@
 // The eSwitch's parser: a frame's key (dpu0_pkg) from its first beat, `len`
 // bytes long, and the vport it came in on. It parses Ethernet, then IPv4
-// and TCP or UDP, or ARP.
+// and TCP or UDP, or ARP. tcp_ctl marks a TCP segment with SYN, FIN or RST
+// set, or too short for its flags: one that conntrack must see.
 module dpu0_parser
   import dpu0_pkg::*;
 (
     input  logic [511:0]     head,
     input  logic [LEN_W-1:0] len,
     input  logic [2:0]       vport,
-    output logic [KEY_W-1:0] key
+    output logic [KEY_W-1:0] key,
+    output logic             tcp_ctl
 );
 
   function automatic logic [7:0] b(int i);
@@ -23,6 +25,7 @@ module dpu0_parser
   assign frag  = ipv4 && (b(20)[5] || !first);
   assign l4    = ipv4 && len >= LEN_W'(38) && b(14)[3:0] == 4'd5 && first &&
                  (b(23) == 8'd6 || b(23) == 8'd17);
+  assign tcp_ctl = l4 && b(23) == 8'd6 && (len < LEN_W'(48) || (b(47) & 8'h07) != '0);
   // Ethernet hardware addresses, 6 bytes, and IPv4 protocol addresses, 4.
   assign arp   = len >= LEN_W'(42) && b(12) == 8'h08 && b(13) == 8'h06 && b(14) == 8'h00 &&
                  b(15) == 8'h01 && b(16) == 8'h08 && b(17) == 8'h00 && b(18) == 8'd6 &&
@@ -50,6 +53,6 @@ module dpu0_parser
   end
 
   logic unused;
-  assign unused = ^head[511:8*42];
+  assign unused = ^head[511:8*48];
 
 endmodule

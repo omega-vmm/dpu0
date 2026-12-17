@@ -4,21 +4,15 @@
 // where the rule's mask is set, or misses. Each rule counts the frames that
 // take it and their bytes.
 //
-// Its commands (dpu0_ctrl): set puts a rule in entry `entry`, its counters
-// cleared; del takes entry `entry`'s out; entry_packets and entry_bytes are
-// its counters.
+// Its commands, those of cmd without ct (dpu0_pkg); entry_packets and
+// entry_bytes are entry cmd.entry's counters.
 module dpu0_table
   import dpu0_pkg::*;
 (
     input  logic             clk,
     input  logic             rst,
 
-    input  logic             set,
-    input  logic             del,
-    input  logic [IDX_W-1:0] entry,
-    input  logic [KEY_W-1:0] set_key,
-    input  logic [KEY_W-1:0] set_mask,
-    input  action_t          set_action,
+    input  cmd_t             cmd,
     output logic [63:0]      entry_packets,
     output logic [63:0]      entry_bytes,
 
@@ -51,6 +45,12 @@ module dpu0_table
     end
   end
 
+  logic             set, del;
+  logic [IDX_W-1:0] entry;
+
+  assign set           = !cmd.ct && cmd.set;
+  assign del           = !cmd.ct && cmd.del;
+  assign entry         = cmd.entry[IDX_W-1:0];
   assign entry_packets = packets_q[entry];
   assign entry_bytes   = bytes_q[entry];
 
@@ -67,9 +67,9 @@ module dpu0_table
         bytes_q[count_index]   <= bytes_q[count_index] + 64'(count_bytes);
       end
       if (set) begin
-        key_q[entry]     <= set_key;
-        mask_q[entry]    <= set_mask;
-        act_q[entry]     <= set_action;
+        key_q[entry]     <= cmd.key;
+        mask_q[entry]    <= cmd.mask;
+        act_q[entry]     <= cmd.action;
         valid_q[entry]   <= 1'b1;
         packets_q[entry] <= '0;
         bytes_q[entry]   <= '0;
@@ -77,5 +77,8 @@ module dpu0_table
       if (del) valid_q[entry] <= 1'b0;
     end
   end
+
+  logic unused;
+  assign unused = ^{cmd.entry[15:IDX_W], cmd.zone, cmd.reply};
 
 endmodule

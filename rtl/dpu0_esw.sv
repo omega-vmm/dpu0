@@ -9,7 +9,12 @@
 // which the eSwitch manager's commands write (dpu0_ctrl): a rule forwards
 // it to a set of vports, a copy each, or drops it, and a miss, as a
 // BlueField's slow path, goes to the CPU port as a packet-in tagged with
-// its vport. A packet-out from the CPU port goes to the vport its tag
+// its vport. A ct rule looks the frame's connection up in the connection
+// table (dpu0_ct), and then the frame up again, in the rule's chain with
+// the connection's state, a cycle each; a frame whose connection is not
+// there, a TCP segment conntrack must see (tcp_ctl), or one whose rule
+// there is ct again, takes the slow path as a miss does, to be looked up
+// from the start in software. A packet-out from the CPU port goes to the vport its tag
 // names, or is dropped if there is none. Each vport and the CPU port has a
 // queue, and a copy for a full one is dropped. The copies of a frame share
 // its slot, which counts the queues and egresses it is still for; each
@@ -61,17 +66,12 @@ module dpu0_esw
     input  logic [31:0]            cpu_tx_tag,
     output logic                   cpu_tx_ready,
 
-    // The flow table's commands, the eSwitch manager's (dpu0_ctrl), and
-    // their reset.
+    // The eSwitch manager's commands to the tables (dpu0_ctrl), the
+    // counters of the entry they name, and the tables' reset.
     input  logic                   table_rst,
-    input  logic                   table_set,
-    input  logic                   table_del,
-    input  logic [IDX_W-1:0]       table_entry,
-    input  logic [KEY_W-1:0]       table_key,
-    input  logic [KEY_W-1:0]       table_mask,
-    input  action_t                table_action,
-    output logic [63:0]            table_packets,
-    output logic [63:0]            table_bytes,
+    input  cmd_t                   cmd,
+    output logic [63:0]            cmd_packets,
+    output logic [63:0]            cmd_bytes,
 
     output logic                   busy
 );
@@ -204,20 +204,29 @@ module dpu0_esw
     end
   end
 
-  // The frame classified, c's, and its key (dpu0_pkg).
+  // The classifier, taking a frame, c's, once it has sent the last on, in
+  // K_FRAME; and for a ct rule, its connection in K_CT and its lookup again
+  // in K_AGAIN. d is the frame and key the key looked up.
+  typedef enum logic [1:0] {K_FRAME, K_CT, K_AGAIN} kstate_t;
+
+  kstate_t kstate_q;
+
   dpu0_arb #(
       .N(N)
   ) u_class (
       .clk,
       .rst_n(ecpf_rst_n),
-      .req  (frame),
+      .req  (frame & {N{kstate_q == K_FRAME}}),
       .grant(classified)
   );
 
   int               c;
-  desc_t            cd;
+  desc_t            cd, cd_q, d;
   logic [511:0]     h;
-  logic [KEY_W-1:0] key;
+  logic [KEY_W-1:0] parsed, key, key_q;
+  logic             tcp_ctl, tcp_ctl_q;
+  logic [15:0]      zone_q;
+  logic [7:0]       chain_q;
 
   always_comb begin
     c = 0;
@@ -230,24 +239,25 @@ module dpu0_esw
       .head (h),
       .len  (cd.len),
       .vport(cd.vport),
-      .key
+      .key  (parsed),
+      .tcp_ctl
   );
 
-  logic             hit, looked_up;
+  assign d   = kstate_q == K_FRAME ? cd : cd_q;
+  assign key = kstate_q == K_AGAIN ? key_q : parsed;
+
+  logic             hit, looked_up, go_ct;
   logic [IDX_W-1:0] hit_index;
   action_t          hit_action;
+  logic [63:0]      table_packets, table_bytes;
 
-  assign looked_up = classified != '0 && c != CPU;
+  assign looked_up = kstate_q == K_FRAME && classified != '0 && c != CPU || kstate_q == K_AGAIN;
+  assign go_ct     = kstate_q == K_FRAME && looked_up && hit && hit_action.ct;
 
   dpu0_table u_table (
       .clk,
       .rst          (table_rst),
-      .set          (table_set),
-      .del          (table_del),
-      .entry        (table_entry),
-      .set_key      (table_key),
-      .set_mask     (table_mask),
-      .set_action   (table_action),
+      .cmd,
       .entry_packets(table_packets),
       .entry_bytes  (table_bytes),
       .key,
@@ -256,33 +266,98 @@ module dpu0_esw
       .hit_action,
       .count      (looked_up && hit),
       .count_index(hit_index),
-      .count_bytes(16'(cd.len))
+      .count_bytes(16'(d.len))
   );
 
-  // The queues the frame goes to, those of them with room, and whether it
-  // goes to none, its slot freed.
+  // The frame's connection, if it has one the table holds and the
+  // eSwitch may take it by.
+  logic              ct_hit, ct_reply, conn;
+  logic [CONN_W-1:0] ct_index;
+  logic [63:0]       ct_packets, ct_bytes;
+
+  assign conn = kstate_q == K_CT && ct_hit && (key_q[8+:8] & KEY_L4) != '0 && !tcp_ctl_q;
+
+  dpu0_ct u_ct (
+      .clk,
+      .rst          (table_rst),
+      .cmd,
+      .entry_packets(ct_packets),
+      .entry_bytes  (ct_bytes),
+      .key          (key_q),
+      .zone         (zone_q),
+      .hit          (ct_hit),
+      .hit_index    (ct_index),
+      .hit_reply    (ct_reply),
+      .count        (conn),
+      .count_index  (ct_index),
+      .count_bytes  (16'(d.len))
+  );
+
+  assign cmd_packets = cmd.ct ? ct_packets : table_packets;
+  assign cmd_bytes   = cmd.ct ? ct_bytes : table_bytes;
+
+  always_ff @(posedge clk) begin
+    if (!ecpf_rst_n) begin
+      kstate_q <= K_FRAME;
+    end else begin
+      case (kstate_q)
+        K_FRAME: begin
+          if (go_ct) kstate_q <= K_CT;
+          cd_q      <= cd;
+          key_q     <= parsed;
+          tcp_ctl_q <= tcp_ctl;
+          zone_q    <= hit_action.zone;
+          chain_q   <= hit_action.chain;
+        end
+        K_CT: begin
+          kstate_q <= conn ? K_AGAIN : K_FRAME;
+          key_q[8*KEY_CHAIN+:8] <= chain_q;
+          key_q[8*KEY_CT+:8]    <= CT_TRK | CT_EST | (ct_reply ? CT_RPL : 8'h00);
+        end
+        default: kstate_q <= K_FRAME;
+      endcase
+    end
+  end
+
+  // The frame sent on, the queues it goes to, those of them with room, and
+  // whether it goes to none, its slot freed.
+  logic               routing, class_free;
   logic [NQUEUES-1:0] dest, enq;
-  logic               class_free;
 
   logic [QP_W:0]     count_q[NQUEUES];
   logic [QP_W-1:0]   head_q[NQUEUES], tail_q[NQUEUES];
   desc_t             q_q[NQUEUES][QDEPTH];
 
   always_comb begin
-    dest = '0;
-    if (c == CPU) begin
-      if (!frame_drop[c]) dest[cd.vport] = 1'b1;
-    end else if (hit) begin
-      dest[VPORTS-1:0] = hit_action.vports[VPORTS-1:0];
-    end else begin
-      dest[Q_CPU] = 1'b1;
-    end
+    routing = 1'b0;
+    dest    = '0;
+    case (kstate_q)
+      K_FRAME: begin
+        routing = classified != '0 && !go_ct;
+        if (c == CPU) begin
+          if (!frame_drop[c]) dest[cd.vport] = 1'b1;
+        end else if (hit) begin
+          dest[VPORTS-1:0] = hit_action.vports[VPORTS-1:0];
+        end else begin
+          dest[Q_CPU] = 1'b1;
+        end
+      end
+      K_CT: begin
+        routing     = !conn;
+        dest[Q_CPU] = 1'b1;
+      end
+      default: begin
+        routing = 1'b1;
+        if (hit && !hit_action.ct) dest[VPORTS-1:0] = hit_action.vports[VPORTS-1:0];
+        else dest[Q_CPU] = 1'b1;
+      end
+    endcase
   end
 
   for (genvar q = 0; q < NQUEUES; q++) begin : g_enq
-    assign enq[q] = classified != '0 && dest[q] && count_q[q] != (QP_W + 1)'(QDEPTH);
+    assign enq[q] = routing && dest[q] && count_q[q] != (QP_W + 1)'(QDEPTH);
   end
-  assign class_free = classified != '0 && enq == '0;
+  assign class_free = routing && enq == '0;
 
   // Each slot's references: the queues and egresses its frame is still for.
   logic [$clog2(NQUEUES+1)-1:0] refs_q[SLOTS];
@@ -414,8 +489,8 @@ module dpu0_esw
       end
     end else begin
       for (int s = 0; s < N; s++) if (alloc_granted[s]) free_q[alloc_slot] <= 1'b0;
-      if (classified != '0) refs_q[cd.slot] <= $bits(refs_q[0])'($countones(enq));
-      if (class_free) free_q[cd.slot] <= 1'b1;
+      if (routing) refs_q[d.slot] <= $bits(refs_q[0])'($countones(enq));
+      if (class_free) free_q[d.slot] <= 1'b1;
       for (int i = 0; i < SLOTS; i++) begin
         logic [$bits(refs_q[0])-1:0] n;
         n = '0;
@@ -431,7 +506,7 @@ module dpu0_esw
         in  = enq[q];
         out = pop[q];
         if (in) begin
-          q_q[q][tail_q[q]] <= cd;
+          q_q[q][tail_q[q]] <= d;
           tail_q[q]         <= tail_q[q] + 1'b1;
         end
         if (out) head_q[q] <= head_q[q] + 1'b1;
@@ -440,7 +515,7 @@ module dpu0_esw
     end
   end
 
-  assign busy = in_busy != '0 || e_busy != '0;
+  assign busy = in_busy != '0 || kstate_q != K_FRAME || e_busy != '0;
 
   logic unused;
   assign unused = ^{uplink_q, uplink_vport, host_vport, cpu_q, hit_action.vports};

@@ -1,19 +1,26 @@
 // The eSwitch manager's controlq, framed as virtio-net's (virtio 1.4,
 // 5.1.6.5): each chain a command, device-readable, then its result and ack,
 // device-writable. A command, its fields little-endian:
-//   0     class, CLASS_TABLE        1     command
-//   2-3   entry of the flow table (dpu0_table)
-// and for TABLE_SET the rule:
-//   4     action, ACTION_FORWARD or ACTION_DROP
-//   6-7   the vports to forward to, bit v vport v's
+//   0     class: CLASS_TABLE, the flow table (dpu0_table), or CLASS_CT, the
+//         connection table (dpu0_ct)
+//   1     command: SET, DEL or READ
+//   2-3   entry
+// and for SET, a rule, 72 bytes in all:
+//   4     action: ACTION_FORWARD, ACTION_DROP or ACTION_CT
+//   5     ACTION_CT's chain
+//   6-7   ACTION_FORWARD's vports, bit v vport v's; ACTION_CT's zone
 //   8-39  key (dpu0_pkg)            40-71 mask
-// TABLE_SET puts the rule in the entry, its counters cleared; TABLE_DEL
-// takes the entry's out; TABLE_READ's result is the entry's counters, its
-// frames then its bytes, 8 bytes each. The ack, VIRTIO_NET_OK or
-// VIRTIO_NET_ERR, is the last byte written: after the result if the
-// command was carried out, alone if not, as for a class, command, entry or
-// action unknown, a forward to no vport or one past the last, or a chain
-// too short for the command or its result. A chain with nothing writable is used as it is.
+// or a connection, 40 bytes in all:
+//   4     CONN_REPLY if its tuple is its reply's
+//   6-7   zone
+//   8-39  key, whose IPv4 protocol, addresses and ports are its tuple
+// SET puts it in the entry, its counters cleared; DEL takes the entry's
+// out; READ's result is the entry's counters, its frames then its bytes, 8
+// bytes each. The ack, VIRTIO_NET_OK or VIRTIO_NET_ERR, is the last byte
+// written: after the result if the command was carried out, alone if not,
+// as for a class, command, entry, action or flag unknown, a forward to no
+// vport or one past the last, or a chain too short for the command or its
+// result. A chain with nothing writable is used as it is.
 module dpu0_ctrl
   import dpu0_pkg::*;
 #(
@@ -41,23 +48,19 @@ module dpu0_ctrl
     input  logic              ws_ready,
     output logic [DATA_W-1:0] ws_data,
 
-    output logic              table_set,
-    output logic              table_del,
-    output logic [IDX_W-1:0]  table_entry,
-    output logic [KEY_W-1:0]  table_key,
-    output logic [KEY_W-1:0]  table_mask,
-    output action_t           table_action,
-    input  logic [63:0]       table_packets,
-    input  logic [63:0]       table_bytes,
+    output cmd_t              cmd,
+    input  logic [63:0]       cmd_packets,
+    input  logic [63:0]       cmd_bytes,
 
     output logic              busy
 );
 
-  localparam logic [7:0] CLASS_TABLE = 8'd0;
-  localparam logic [7:0] TABLE_SET = 8'd0, TABLE_DEL = 8'd1, TABLE_READ = 8'd2;
-  localparam logic [7:0] ACTION_FORWARD = 8'd0, ACTION_DROP = 8'd1;
+  localparam logic [7:0] CLASS_TABLE = 8'd0, CLASS_CT = 8'd1;
+  localparam logic [7:0] SET = 8'd0, DEL = 8'd1, READ = 8'd2;
+  localparam logic [7:0] ACTION_FORWARD = 8'd0, ACTION_DROP = 8'd1, ACTION_CT = 8'd2;
+  localparam logic [7:0] CONN_REPLY = 8'h01;
   localparam logic [7:0] VIRTIO_NET_OK = 8'd0, VIRTIO_NET_ERR = 8'd1;
-  localparam int HEAD_LEN = 4, SET_LEN = 72, READ_LEN = 16;
+  localparam int HEAD_LEN = 4, SET_LEN = 72, CONN_LEN = 40, READ_LEN = 16;
   localparam int BEATS = (8 * SET_LEN + DATA_W - 1) / DATA_W;
 
   typedef enum logic [2:0] {C_IDLE, C_READ, C_DO, C_WRITE, C_FIN} state_t;
@@ -68,30 +71,46 @@ module dpu0_ctrl
   logic [BEATS*DATA_W-1:0]  cmd_q;
   logic [127:0]             counts_q;
 
-  logic [7:0]  class_, command, action;
+  logic [7:0]  class_, command, action, flags;
   logic [15:0] entry, vports;
-  logic        ok, read;
+  logic        ct, ok, rule_ok, conn_ok, read;
 
   assign class_  = cmd_q[7:0];
   assign command = cmd_q[15:8];
   assign entry   = cmd_q[31:16];
   assign action  = cmd_q[39:32];
+  assign flags   = cmd_q[39:32];
   assign vports  = cmd_q[63:48];
-  assign read    = command == TABLE_READ;
-  assign ok      = chain_rlen >= 32'(HEAD_LEN) && class_ == CLASS_TABLE &&
-                   entry < 16'(ENTRIES) &&
-                   (command == TABLE_SET && chain_rlen >= 32'(SET_LEN) &&
-                    (action == ACTION_DROP ||
-                     action == ACTION_FORWARD && vports != '0 && vports >> VPORTS == '0) ||
-                    command == TABLE_DEL ||
+  assign ct      = class_ == CLASS_CT;
+  assign read    = command == READ;
+  assign rule_ok = chain_rlen >= 32'(SET_LEN) &&
+                   (action == ACTION_DROP || action == ACTION_CT ||
+                    action == ACTION_FORWARD && vports != '0 && vports >> VPORTS == '0);
+  assign conn_ok = chain_rlen >= 32'(CONN_LEN) && (flags & ~CONN_REPLY) == '0;
+  assign ok      = chain_rlen >= 32'(HEAD_LEN) &&
+                   (class_ == CLASS_TABLE && entry < 16'(ENTRIES) ||
+                    ct && entry < 16'(CONNS)) &&
+                   (command == SET && (ct ? conn_ok : rule_ok) ||
+                    command == DEL ||
                     read && chain_wlen >= 32'(READ_LEN + 1));
 
-  assign table_set    = state_q == C_DO && ok && command == TABLE_SET;
-  assign table_del    = state_q == C_DO && ok && command == TABLE_DEL;
-  assign table_entry  = entry[IDX_W-1:0];
-  assign table_key    = cmd_q[8*8+:KEY_W];
-  assign table_mask   = cmd_q[8*40+:KEY_W];
-  assign table_action = '{vports: action == ACTION_DROP ? 8'd0 : vports[7:0]};
+  always_comb begin
+    cmd        = '0;
+    cmd.ct     = ct;
+    cmd.set    = state_q == C_DO && ok && command == SET;
+    cmd.del    = state_q == C_DO && ok && command == DEL;
+    cmd.entry  = entry;
+    cmd.key    = cmd_q[8*8+:KEY_W];
+    cmd.mask   = cmd_q[8*40+:KEY_W];
+    cmd.zone   = vports;
+    cmd.reply  = (flags & CONN_REPLY) != '0;
+    cmd.action = '{
+        ct:     action == ACTION_CT,
+        chain:  cmd_q[47:40],
+        zone:   vports,
+        vports: action == ACTION_FORWARD ? vports[7:0] : 8'd0
+    };
+  end
 
   assign want     = state_q == C_IDLE;
   assign busy     = state_q != C_IDLE;
@@ -134,7 +153,7 @@ module dpu0_ctrl
         C_DO: begin
           ok_q     <= ok;
           result_q <= ok && read;
-          counts_q <= {table_bytes, table_packets};
+          counts_q <= {cmd_bytes, cmd_packets};
           state_q  <= C_WRITE;
         end
         C_WRITE: if (op_done) state_q <= C_FIN;
@@ -150,6 +169,6 @@ module dpu0_ctrl
   end
 
   logic unused;
-  assign unused = ^{cmd_q, entry[15:IDX_W]};
+  assign unused = ^cmd_q;
 
 endmodule

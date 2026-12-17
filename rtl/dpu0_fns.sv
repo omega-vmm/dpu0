@@ -44,17 +44,12 @@ module dpu0_fns
     output logic [31:0]  eth_tx_tag,
     input  logic         eth_tx_ready,
 
-    // The eSwitch manager's flow table commands, and their reset with its
-    // function.
+    // The eSwitch manager's commands to the eSwitch's tables, the counters
+    // of the entry they name, and the tables' reset with its function.
     output logic             table_rst,
-    output logic             table_set,
-    output logic             table_del,
-    output logic [IDX_W-1:0] table_entry,
-    output logic [KEY_W-1:0] table_key,
-    output logic [KEY_W-1:0] table_mask,
-    output action_t          table_action,
-    input  logic [63:0]      table_packets,
-    input  logic [63:0]      table_bytes,
+    output cmd_t             cmd,
+    input  logic [63:0]      cmd_packets,
+    input  logic [63:0]      cmd_bytes,
 
     output logic        busy
 );
@@ -174,15 +169,10 @@ module dpu0_fns
     assign ctrl_ws_valid = 1'b0;
     assign ctrl_ws_data  = '0;
     assign ctrl_busy     = 1'b0;
-    assign table_set     = 1'b0;
-    assign table_del     = 1'b0;
-    assign table_entry   = '0;
-    assign table_key     = '0;
-    assign table_mask    = '0;
-    assign table_action  = '0;
+    assign cmd           = '0;
   end
 
   logic unused;
-  assign unused = ^{fn_active, eth_rx_ready, table_packets, table_bytes};
+  assign unused = ^{fn_active, eth_rx_ready, cmd_packets, cmd_bytes};
 
 endmodule

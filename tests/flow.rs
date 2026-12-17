@@ -1,5 +1,5 @@
-//! The eSwitch's flow table: rules a frame's key is looked up in, written
-//! by commands on the eSwitch manager's controlq.
+//! The eSwitch's flow table, rules a frame's key is looked up in, and its
+//! connection table, written by commands on the eSwitch manager's controlq.
 
 mod common;
 
@@ -12,12 +12,15 @@ const CTRLQ: u16 = 2;
 
 /// A command, as `dpu0_ctrl` lays it out.
 const CLASS_TABLE: u8 = 0;
-const TABLE_SET: u8 = 0;
-const TABLE_DEL: u8 = 1;
-const TABLE_READ: u8 = 2;
+const CLASS_CT: u8 = 1;
+const SET: u8 = 0;
+const DEL: u8 = 1;
+const READ: u8 = 2;
 const ACTION_FORWARD: u8 = 0;
 const ACTION_DROP: u8 = 1;
-/// `TABLE_READ`'s result: frames and bytes.
+const ACTION_CT: u8 = 2;
+const CONN_REPLY: u8 = 1;
+/// `READ`'s result: frames and bytes.
 const COUNTERS_LEN: usize = 16;
 
 /// A frame's key, as `dpu0_pkg` lays it out.
@@ -32,9 +35,17 @@ const KEY_ARP: u8 = 1 << 4;
 const KEY_DST_MAC: usize = 2;
 const KEY_ETHERTYPE: usize = 14;
 const KEY_IP_PROTO: usize = 16;
+const KEY_CHAIN: usize = 17;
+const KEY_CT: usize = 18;
+const CT_TRK: u8 = 1 << 0;
+const CT_EST: u8 = 1 << 1;
+const CT_RPL: u8 = 1 << 2;
+const KEY_IP_SRC: usize = 20;
 const KEY_IP_DST: usize = 24;
+const KEY_SRC_PORT: usize = 28;
 const KEY_DST_PORT: usize = 30;
 
+const TCP: u8 = 6;
 const UDP: u8 = 17;
 
 /// A rule: what of a frame's key it matches, and its action.
@@ -43,6 +54,7 @@ struct Rule {
     key: [u8; KEY_LEN],
     mask: [u8; KEY_LEN],
     action: u8,
+    chain: u8,
     vports: u16,
 }
 
@@ -61,6 +73,17 @@ impl Rule {
     const fn flags(mut self, set: u8, mask: u8) -> Self {
         self.key[KEY_FLAGS] |= set;
         self.mask[KEY_FLAGS] |= mask;
+        self
+    }
+
+    fn in_chain(self, chain: u8) -> Self {
+        self.field(KEY_CHAIN, &[chain])
+    }
+
+    /// Connection state `mask`, that of `set` set and the rest clear.
+    const fn ct_state(mut self, set: u8, mask: u8) -> Self {
+        self.key[KEY_CT] = set;
+        self.mask[KEY_CT] = mask;
         self
     }
 
@@ -112,10 +135,18 @@ impl Rule {
         self
     }
 
-    /// The `TABLE_SET` command that puts it in entry `index`.
+    /// Its connection in `zone`, then a lookup in chain `chain`.
+    const fn ct(mut self, zone: u16, chain: u8) -> Self {
+        self.action = ACTION_CT;
+        self.chain = chain;
+        self.vports = zone;
+        self
+    }
+
+    /// The `SET` command that puts it in entry `index`.
     fn set(&self, index: u16) -> Vec<u8> {
-        let mut cmd = head(TABLE_SET, index);
-        cmd.extend([self.action, 0]);
+        let mut cmd = head(CLASS_TABLE, SET, index);
+        cmd.extend([self.action, self.chain]);
         cmd.extend(self.vports.to_le_bytes());
         cmd.extend(self.key);
         cmd.extend(self.mask);
@@ -124,9 +155,61 @@ impl Rule {
 }
 
 /// A command's class, command and entry.
-fn head(command: u8, index: u16) -> Vec<u8> {
+fn head(class: u8, command: u8, index: u16) -> Vec<u8> {
     let [lo, hi] = index.to_le_bytes();
-    vec![CLASS_TABLE, command, lo, hi]
+    vec![class, command, lo, hi]
+}
+
+/// A connection's direction: zone, protocol, and source and destination
+/// addresses and ports.
+#[derive(Clone, Copy, Debug)]
+struct Conn {
+    zone: u16,
+    proto: u8,
+    src: ([u8; 4], u16),
+    dst: ([u8; 4], u16),
+}
+
+impl Conn {
+    /// The other direction.
+    const fn reverse(self) -> Self {
+        Self {
+            src: self.dst,
+            dst: self.src,
+            ..self
+        }
+    }
+
+    /// The `SET` command that puts it in entry `index`.
+    fn set(&self, index: u16, flags: u8) -> Vec<u8> {
+        let mut key = [0; KEY_LEN];
+        key[KEY_IP_PROTO] = self.proto;
+        key[KEY_IP_SRC..KEY_IP_SRC + 4].copy_from_slice(&self.src.0);
+        key[KEY_IP_DST..KEY_IP_DST + 4].copy_from_slice(&self.dst.0);
+        key[KEY_SRC_PORT..KEY_SRC_PORT + 2].copy_from_slice(&self.src.1.to_be_bytes());
+        key[KEY_DST_PORT..KEY_DST_PORT + 2].copy_from_slice(&self.dst.1.to_be_bytes());
+        let mut cmd = head(CLASS_CT, SET, index);
+        cmd.extend([flags, 0]);
+        cmd.extend(self.zone.to_le_bytes());
+        cmd.extend(key);
+        cmd
+    }
+
+    /// A frame of it, with TCP flags `flags`.
+    fn frame(&self, flags: u8) -> Vec<u8> {
+        let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, self.proto, 0, 0];
+        ip.extend(self.src.0);
+        ip.extend(self.dst.0);
+        ip.extend(self.src.1.to_be_bytes());
+        ip.extend(self.dst.1.to_be_bytes());
+        if self.proto == TCP {
+            ip.extend([0, 0, 0, 1, 0, 0, 0, 1, 0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+        } else {
+            ip.extend([0, 12, 0, 0]);
+        }
+        ip.extend([7; 20]);
+        frame(A, 0x0800, &ip)
+    }
 }
 
 const OK: u8 = VIRTIO_NET_OK as u8;
@@ -150,12 +233,21 @@ impl Esw {
     }
 
     fn remove(&mut self, index: u16) {
-        assert_eq!(self.command(&head(TABLE_DEL, index), 1), [OK]);
+        assert_eq!(self.command(&head(CLASS_TABLE, DEL, index), 1), [OK]);
+    }
+
+    fn connect(&mut self, index: u16, conn: &Conn, flags: u8) {
+        assert_eq!(self.command(&conn.set(index, flags), 1), [OK]);
     }
 
     /// Entry `index`'s frames and bytes.
     fn counters(&mut self, index: u16) -> (u64, u64) {
-        let r = self.command(&head(TABLE_READ, index), COUNTERS_LEN + 1);
+        self.counters_of(CLASS_TABLE, index)
+    }
+
+    /// Entry `index`'s frames and bytes, of the table of `class`.
+    fn counters_of(&mut self, class: u8, index: u16) -> (u64, u64) {
+        let r = self.command(&head(class, READ, index), COUNTERS_LEN + 1);
         assert_eq!(r[COUNTERS_LEN..], [OK]);
         let u64_at = |at: usize| u64::from_le_bytes(r[at..at + 8].try_into().unwrap());
         (u64_at(0), u64_at(8))
@@ -355,10 +447,9 @@ fn a_rule_deleted_misses() {
 fn commands_the_table_cannot_carry_out_are_refused() {
     let mut esw = Esw::new();
     let rule = Rule::default().ingress(1).drop();
-    let mut bad_class = head(TABLE_DEL, 0);
-    bad_class[0] = 1;
+    let bad_class = head(2, DEL, 0);
     let mut bad_action = rule.set(0);
-    bad_action[4] = 2;
+    bad_action[4] = 3;
     let set = rule.set(0);
     for (cmd, why) in [
         (rule.set(16), "an entry past the table"),
@@ -366,18 +457,24 @@ fn commands_the_table_cannot_carry_out_are_refused() {
         (rule.forward_each(&[]).set(0), "a forward to no vport"),
         (bad_action, "an action unknown"),
         (bad_class, "a class unknown"),
-        (head(3, 0), "a command unknown"),
+        (head(CLASS_TABLE, 3, 0), "a command unknown"),
         (set[..set.len() - 1].to_vec(), "a rule cut short"),
-        (head(TABLE_DEL, 0)[..3].to_vec(), "a command cut short"),
+        (
+            head(CLASS_TABLE, DEL, 0)[..3].to_vec(),
+            "a command cut short",
+        ),
     ] {
         assert_eq!(esw.command(&cmd, 1), [ERR], "{why}");
     }
     assert_eq!(
-        esw.command(&head(TABLE_READ, 0), COUNTERS_LEN),
+        esw.command(&head(CLASS_TABLE, READ, 0), COUNTERS_LEN),
         [ERR],
         "no room for the counters"
     );
-    assert_eq!(esw.command(&rule.set(0), 0), [], "no room for the ack");
+    assert!(
+        esw.command(&rule.set(0), 0).is_empty(),
+        "no room for the ack"
+    );
     let f = frame(A, 0x88b5, &[12; 60]);
     assert!(esw.host[0].send(&f).is_empty());
     assert_eq!(esw.packet_in(), Some((1, f)), "no rule set");
@@ -497,5 +594,110 @@ fn an_arp_request_is_matched_by_its_opcode_and_target() {
     ] {
         assert!(esw.host[0].send(&f).is_empty());
         assert_eq!(esw.packet_in(), Some((1, f)), "{why} misses");
+    }
+}
+
+/// A connection's direction from the host's PF, vport 1, to the uplink.
+const FLOW: Conn = Conn {
+    zone: 5,
+    proto: UDP,
+    src: ([10, 0, 0, 2], 4000),
+    dst: ([10, 0, 0, 1], 53),
+};
+
+impl Esw {
+    /// A conntrack pipeline, as OVS's offloaded: chain 0 takes IPv4 from the
+    /// host's PF and the uplink to their connection in zone 5, and chain 1
+    /// forwards each direction of an established one to the other.
+    fn conntrack(&mut self) {
+        let ipv4 = Rule::default().in_chain(0).flag(KEY_IPV4);
+        self.install(0, &ipv4.ingress(1).ct(FLOW.zone, 1));
+        self.install(1, &ipv4.ingress(0).ct(FLOW.zone, 1));
+        let est = Rule::default().in_chain(1);
+        let state = CT_TRK | CT_EST | CT_RPL;
+        self.install(
+            2,
+            &est.ingress(1).ct_state(CT_TRK | CT_EST, state).forward(0),
+        );
+        self.install(3, &est.ingress(0).ct_state(state, state).forward(1));
+    }
+}
+
+#[test]
+fn an_established_connection_is_forwarded_both_ways() {
+    let mut esw = Esw::new();
+    esw.conntrack();
+    esw.connect(0, &FLOW, 0);
+    esw.connect(1, &FLOW.reverse(), CONN_REPLY);
+    let out = FLOW.frame(0);
+    assert_eq!(esw.host[0].send(&out), std::slice::from_ref(&out));
+    let back = FLOW.reverse().frame(0);
+    esw.ecpf.arrive(&back);
+    assert_eq!(esw.host[0].recv(), Some(back.clone()));
+    assert_eq!(esw.packet_in(), None);
+    assert_eq!(esw.counters_of(CLASS_CT, 0), (1, out.len() as u64));
+    assert_eq!(esw.counters_of(CLASS_CT, 1), (1, back.len() as u64));
+    assert_eq!(esw.counters(0).0, 1, "the ct rule's");
+    assert_eq!(esw.counters(2).0, 1, "chain 1's");
+}
+
+#[test]
+fn a_frame_without_its_connection_takes_the_slow_path() {
+    let mut esw = Esw::new();
+    esw.conntrack();
+    let other_zone = Conn { zone: 6, ..FLOW };
+    esw.connect(0, &other_zone, 0);
+    let mut deleted = FLOW;
+    deleted.dst.1 = 54;
+    esw.connect(1, &deleted, 0);
+    assert_eq!(esw.command(&head(CLASS_CT, DEL, 1), 1), [OK]);
+    for (conn, why) in [(FLOW, "in another zone"), (deleted, "deleted")] {
+        let f = conn.frame(0);
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.packet_in(), Some((1, f)), "{why}");
+    }
+}
+
+#[test]
+fn tcp_segments_conntrack_must_see_take_the_slow_path() {
+    const SYN: u8 = 0x02;
+    const ACK: u8 = 0x10;
+    const FIN: u8 = 0x01;
+    const RST: u8 = 0x04;
+    let mut esw = Esw::new();
+    esw.conntrack();
+    let tcp = Conn { proto: TCP, ..FLOW };
+    esw.connect(0, &tcp, 0);
+    let ack = tcp.frame(ACK);
+    assert_eq!(esw.host[0].send(&ack), std::slice::from_ref(&ack));
+    for flags in [SYN, ACK | FIN, RST] {
+        let f = tcp.frame(flags);
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.packet_in(), Some((1, f)), "flags {flags:#x}");
+    }
+}
+
+#[test]
+fn a_ct_rule_after_a_connection_takes_the_slow_path() {
+    let mut esw = Esw::new();
+    let ipv4 = Rule::default().flag(KEY_IPV4).ingress(1);
+    esw.install(0, &ipv4.in_chain(0).ct(FLOW.zone, 1));
+    esw.install(1, &ipv4.in_chain(1).ct(FLOW.zone, 2));
+    esw.connect(0, &FLOW, 0);
+    let f = FLOW.frame(0);
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.packet_in(), Some((1, f)));
+}
+
+#[test]
+fn connection_commands_the_table_cannot_carry_out_are_refused() {
+    let mut esw = Esw::new();
+    let set = FLOW.set(0, 0);
+    for (cmd, why) in [
+        (FLOW.set(32, 0), "an entry past the table"),
+        (FLOW.set(0, 2), "a flag unknown"),
+        (set[..set.len() - 1].to_vec(), "a connection cut short"),
+    ] {
+        assert_eq!(esw.command(&cmd, 1), [ERR], "{why}");
     }
 }
