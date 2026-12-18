@@ -1244,11 +1244,12 @@ static int dpu_flower_destroy(struct dpu *dpu, struct flow_cls_offload *f)
 
 	mutex_lock(&dpu->table_lock);
 	r = dpu_rule_find(dpu, f->cookie, &index);
-	if (r)
+	if (r) {
 		err = dpu_clear(dpu, DPU_CLASS_TABLE, index);
-	if (!err) {
-		r->used = false;
+		r->used = err;
+		/* Even if the command failed: tc frees the flowtable next. */
 		zone = r->zone;
+		r->zone = NULL;
 	}
 	mutex_unlock(&dpu->table_lock);
 	dpu_ct_zone_put(dpu, zone);
