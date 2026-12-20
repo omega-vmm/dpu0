@@ -1,6 +1,6 @@
 ip = ["sdpram", "spram", "virtio_pci"]
 ethernet = true
-e2e = "dpu host"
+e2e = "chip-guest dpu host"
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [pcie]
@@ -19,7 +19,7 @@ sriov = { total-vfs = 2, vf-device-id = 0x1041 }
 # flow table's commands. Its queues are on the virtio PCI transport; it is
 # no virtio device.
 [link.ecpf]
-e2e = "dpu ecpf"
+e2e = "chip-guest dpu ecpf"
 # The DPU's OS: Ubuntu, as NVIDIA's is.
 os = "ubuntu"
 
