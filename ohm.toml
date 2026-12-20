@@ -1,9 +1,18 @@
-ip = ["sdpram", "spram", "virtio_pci"]
+[package]
+name = "dpu0"
+version = "0.1.0"
+
+[dependencies]
+sdpram = { path = "../../ip/sdpram" }
+spram = { path = "../../ip/spram" }
+virtio_pci = { path = "../../ip/virtio_pci" }
+
+[chip]
 ethernet = true
 e2e = "chip-guest dpu host"
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
-[pcie]
+[chip.pcie]
 vendor-id = 0x1af4
 device-id = 0x1041
 revision-id = 0x01
@@ -18,12 +27,12 @@ sriov = { total-vfs = 2, vf-device-id = 0x1041 }
 # through which its driver represents each vport, and a controlq, of the
 # flow table's commands. Its queues are on the virtio PCI transport; it is
 # no virtio device.
-[link.ecpf]
+[chip.link.ecpf]
 e2e = "chip-guest dpu ecpf"
 # The DPU's OS: Ubuntu, as NVIDIA's is.
 os = "ubuntu"
 
-[link.ecpf.pcie]
+[chip.link.ecpf.pcie]
 vendor-id = 0x1234
 device-id = 0x0d01
 revision-id = 0x01
