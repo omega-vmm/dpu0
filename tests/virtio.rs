@@ -6,9 +6,9 @@ use pcie_sim::rc::Port;
 use pcie_sim::testing::vfs;
 use virtio_bindings::virtio_config::VIRTIO_F_SR_IOV;
 use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
-use virtio_pci::Virtio;
-use virtio_pci::driver::net::TXQ;
-use virtio_pci::suite::net::{self, FEATURES};
+use virtio_host::Virtio;
+use virtio_host::driver::net::TXQ;
+use virtio_host::suite::net::{self, FEATURES};
 
 /// The host's function `f`.
 fn function(f: u8) -> Port<Top> {
@@ -34,12 +34,12 @@ mod host_pf {
     use super::*;
 
     const VIRTIO: Virtio<Port<Top>> = virtio(|| function(0), PF_FEATURES);
-    virtio_pci::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_conformance!(VIRTIO);
 }
 
 mod host_vf {
     use super::*;
 
     const VIRTIO: Virtio<Port<Top>> = virtio(|| function(2), FEATURES);
-    virtio_pci::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_conformance!(VIRTIO);
 }

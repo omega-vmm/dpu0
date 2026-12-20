@@ -4,7 +4,7 @@ use dpu0::Top;
 use pci_host::{BAR0, Function, HOST, HOST_SIZE};
 use pcie_sim::rc::Port;
 use pcie_sim::testing::vfs;
-use virtio_pci::driver::net::Net;
+use virtio_host::driver::net::Net;
 
 pub(crate) const HOST_FNS: usize = 3;
 pub(crate) const VPORTS: u16 = 1 + HOST_FNS as u16;
