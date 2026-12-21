@@ -3,9 +3,9 @@ name = "dpu0"
 version = "0.1.0"
 
 [dependencies]
-sdpram = { path = "../../ip/sdpram" }
-spram = { path = "../../ip/spram" }
-virtio_pci = { path = "../../ip/virtio_pci" }
+sdpram = "0.1"
+spram = "0.1"
+virtio_pci = "0.1"
 
 [chip]
 ethernet = true
