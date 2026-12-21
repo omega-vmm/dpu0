@@ -174,7 +174,7 @@ module dpu0_esw
     for (int i = SLOTS - 1; i >= 0; i--) if (free_q[i]) alloc_slot = SLOT_W'(i);
   end
 
-  dpu0_arb #(
+  rr_arb #(
       .N(N)
   ) u_alloc (
       .clk,
@@ -183,7 +183,7 @@ module dpu0_esw
       .grant(alloc_granted)
   );
 
-  dpu0_arb #(
+  rr_arb #(
       .N(N)
   ) u_wr (
       .clk,
@@ -211,7 +211,7 @@ module dpu0_esw
 
   kstate_t kstate_q;
 
-  dpu0_arb #(
+  rr_arb #(
       .N(N)
   ) u_class (
       .clk,
@@ -464,7 +464,7 @@ module dpu0_esw
   assign host_rx_fn = 3'(host_q);
   assign cpu_rx_tag = 32'(cpu_vport);
 
-  dpu0_arb #(
+  rr_arb #(
       .N(N)
   ) u_rd (
       .clk,

@@ -60,7 +60,7 @@ module dpu0_egress
   assign pop   = chosen;
   assign busy  = sending_q || ready != '0;
 
-  dpu0_arb #(
+  rr_arb #(
       .N(NQ)
   ) u_arb (
       .clk,
