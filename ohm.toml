@@ -4,7 +4,7 @@ version = "0.1.0"
 
 [dependencies]
 sdpram = "0.1"
-spram = "0.1"
+spram = "0.2"
 virtio_pci = "0.1"
 
 [chip]
