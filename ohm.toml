@@ -3,6 +3,7 @@ name = "dpu0"
 version = "0.1.0"
 
 [dependencies]
+fifo = "0.1"
 rr_arb = "0.1"
 sdpram = "0.1"
 spram = "0.2"

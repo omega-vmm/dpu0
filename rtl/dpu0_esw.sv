@@ -324,9 +324,7 @@ module dpu0_esw
   logic               routing, class_free;
   logic [NQUEUES-1:0] dest, enq;
 
-  logic [QP_W:0]     count_q[NQUEUES];
-  logic [QP_W-1:0]   head_q[NQUEUES], tail_q[NQUEUES];
-  desc_t             q_q[NQUEUES][QDEPTH];
+  logic [QP_W:0] count[NQUEUES];
 
   always_comb begin
     routing = 1'b0;
@@ -355,7 +353,7 @@ module dpu0_esw
   end
 
   for (genvar q = 0; q < NQUEUES; q++) begin : g_enq
-    assign enq[q] = routing && dest[q] && count_q[q] != (QP_W + 1)'(QDEPTH);
+    assign enq[q] = routing && dest[q] && count[q] != (QP_W + 1)'(QDEPTH);
   end
   assign class_free = routing && enq == '0;
 
@@ -369,8 +367,20 @@ module dpu0_esw
   desc_t              q_desc[NQUEUES];
 
   for (genvar q = 0; q < NQUEUES; q++) begin : g_q
-    assign q_valid[q] = count_q[q] != '0;
-    assign q_desc[q]  = q_q[q][head_q[q]];
+    fifo #(
+        .T    (desc_t),
+        .DEPTH(QDEPTH)
+    ) u_q (
+        .clk,
+        .rst_n(ecpf_rst_n),
+        .push (enq[q]),
+        .wdata(d),
+        .pop  (pop[q]),
+        .head (q_desc[q]),
+        .count(count[q])
+    );
+
+    assign q_valid[q] = count[q] != '0;
   end
 
   desc_t uplink_desc[1], host_desc[HOST_NF], cpu_desc[1];
@@ -482,11 +492,6 @@ module dpu0_esw
   always_ff @(posedge clk) begin
     if (!ecpf_rst_n) begin
       free_q <= '1;
-      for (int q = 0; q < NQUEUES; q++) begin
-        count_q[q] <= '0;
-        head_q[q]  <= '0;
-        tail_q[q]  <= '0;
-      end
     end else begin
       for (int s = 0; s < N; s++) if (alloc_granted[s]) free_q[alloc_slot] <= 1'b0;
       if (routing) refs_q[d.slot] <= $bits(refs_q[0])'($countones(enq));
@@ -499,18 +504,6 @@ module dpu0_esw
           refs_q[i] <= refs_q[i] - n;
           if (refs_q[i] == n) free_q[i] <= 1'b1;
         end
-      end
-
-      for (int q = 0; q < NQUEUES; q++) begin
-        logic in, out;
-        in  = enq[q];
-        out = pop[q];
-        if (in) begin
-          q_q[q][tail_q[q]] <= d;
-          tail_q[q]         <= tail_q[q] + 1'b1;
-        end
-        if (out) head_q[q] <= head_q[q] + 1'b1;
-        count_q[q] <= count_q[q] + (QP_W + 1)'(in) - (QP_W + 1)'(out);
       end
     end
   end
