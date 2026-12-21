@@ -1,6 +1,6 @@
 package dpu0_pkg;
 
-  localparam int QSIZE = 128;
+  localparam int QSIZE = dpu0_params_pkg::QSIZE;
 
   localparam logic [63:0] FEATURES = virtio_pkg::F_PLATFORM;
 

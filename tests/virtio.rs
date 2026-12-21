@@ -1,6 +1,7 @@
 //! The host's functions, a PF and its VFs, as their driver has them.
 
 use dpu0::Top;
+use dpu0::params::QSIZE;
 use ohm_test::rc::Port;
 use ohm_test::vfs;
 use pci_host::Wire;
@@ -20,7 +21,7 @@ const fn virtio(new: fn() -> Port<Top>, features: u64) -> Virtio<Port<Top>> {
         new,
         id: VIRTIO_ID_NET as u16,
         features,
-        sizes: &[128; 2],
+        sizes: &[QSIZE as u16; 2],
         nop_queue: TXQ,
         nop: net::nop,
         drain: |p| drop(p.sent()),

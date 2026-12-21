@@ -10,6 +10,7 @@ virtio_pci = "0.1"
 [chip]
 ethernet = true
 e2e = ["ohm-guest", "dpu", "host"]
+params = { QSIZE = 128 }
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [chip.pcie]
