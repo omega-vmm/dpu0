@@ -275,7 +275,7 @@ module dpu0_esw
   logic [CONN_W-1:0] ct_index;
   logic [63:0]       ct_packets, ct_bytes;
 
-  assign conn = kstate_q == K_CT && ct_hit && (key_q[8+:8] & KEY_L4) != '0 && !tcp_ctl_q;
+  assign conn = kstate_q == K_CT && ct_hit && (key_q[8*KEY_FLAGS+:8] & KEY_L4) != '0 && !tcp_ctl_q;
 
   dpu0_ct u_ct (
       .clk,

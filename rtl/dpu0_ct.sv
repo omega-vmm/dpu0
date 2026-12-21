@@ -38,7 +38,7 @@ module dpu0_ct
 
   logic [TUPLE_W-1:0] t;
 
-  assign t = {zone, key[8*16+:8], key[8*20+:96]};
+  assign t = {zone, key[8*KEY_IP_PROTO+:8], key[8*KEY_IP_SRC+:96]};
 
   always_comb begin
     hit       = 1'b0;
@@ -75,7 +75,7 @@ module dpu0_ct
         bytes_q[count_index]   <= bytes_q[count_index] + 64'(count_bytes);
       end
       if (set) begin
-        tuple_q[entry]   <= {cmd.zone, cmd.key[8*16+:8], cmd.key[8*20+:96]};
+        tuple_q[entry]   <= {cmd.zone, cmd.key[8*KEY_IP_PROTO+:8], cmd.key[8*KEY_IP_SRC+:96]};
         reply_q[entry]   <= cmd.reply;
         valid_q[entry]   <= 1'b1;
         packets_q[entry] <= '0;

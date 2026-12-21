@@ -25,15 +25,18 @@ package dpu0_pkg;
   // and in one after a connection's (dpu0_ct), its chain and CT_TRK, CT_EST,
   // and CT_RPL if the frame is its reply's, as tc flower's ct_state has
   // them.
-  localparam int KEY_DWS = 8;
-  localparam int KEY_W   = 32 * KEY_DWS;
+  localparam int KEY_LEN = 32;
+  localparam int KEY_W   = 8 * KEY_LEN;
+
+  localparam int KEY_VPORT = 0, KEY_FLAGS = 1, KEY_DST_MAC = 2, KEY_SRC_MAC = 8,
+                 KEY_ETHERTYPE = 14, KEY_IP_PROTO = 16, KEY_CHAIN = 17, KEY_CT = 18,
+                 KEY_IP_SRC = 20, KEY_IP_DST = 24, KEY_SRC_PORT = 28, KEY_DST_PORT = 30;
 
   localparam logic [7:0] KEY_IPV4 = 8'h01;
   localparam logic [7:0] KEY_L4   = 8'h02;
   localparam logic [7:0] KEY_FRAG = 8'h04;
   localparam logic [7:0] KEY_FIRST_FRAG = 8'h08;
   localparam logic [7:0] KEY_ARP  = 8'h10;
-  localparam int KEY_CHAIN = 17, KEY_CT = 18;
   localparam logic [7:0] CT_TRK = 8'h01, CT_EST = 8'h02, CT_RPL = 8'h04;
 
   // The packet buffer: SLOTS slots of SLOT_BEATS beats, a frame to a slot.

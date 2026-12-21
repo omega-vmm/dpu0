@@ -17,7 +17,7 @@ module dpu0_parser
   endfunction
 
   logic ipv4, first, frag, l4, arp;
-  logic [7:0] k[32];
+  logic [7:0] k[KEY_LEN];
 
   assign ipv4  = len >= LEN_W'(34) && b(12) == 8'h08 && b(13) == 8'h00 && b(14)[7:4] == 4'd4;
   // Fragment offset zero; with More Fragments, a fragment.
@@ -32,24 +32,37 @@ module dpu0_parser
                  b(19) == 8'd4;
 
   always_comb begin
-    for (int i = 0; i < 32; i++) k[i] = '0;
-    k[0] = 8'(vport);
-    k[1] = (ipv4 ? KEY_IPV4 : 8'h00) | (l4 ? KEY_L4 : 8'h00) | (frag ? KEY_FRAG : 8'h00) |
-           (frag && first ? KEY_FIRST_FRAG : 8'h00) | (arp ? KEY_ARP : 8'h00);
-    for (int i = 0; i < 14; i++) k[2+i] = b(i);
-    if (ipv4) begin
-      k[16] = b(23);
-      for (int i = 0; i < 8; i++) k[20+i] = b(26 + i);
+    for (int i = 0; i < KEY_LEN; i++) k[i] = '0;
+    k[KEY_VPORT] = 8'(vport);
+    k[KEY_FLAGS] = (ipv4 ? KEY_IPV4 : 8'h00) | (l4 ? KEY_L4 : 8'h00) | (frag ? KEY_FRAG : 8'h00) |
+                   (frag && first ? KEY_FIRST_FRAG : 8'h00) | (arp ? KEY_ARP : 8'h00);
+    for (int i = 0; i < 6; i++) begin
+      k[KEY_DST_MAC+i] = b(i);
+      k[KEY_SRC_MAC+i] = b(6 + i);
     end
-    if (l4) for (int i = 0; i < 4; i++) k[28+i] = b(34 + i);
-    if (arp) begin
-      k[16] = b(21);
+    k[KEY_ETHERTYPE]   = b(12);
+    k[KEY_ETHERTYPE+1] = b(13);
+    if (ipv4) begin
+      k[KEY_IP_PROTO] = b(23);
       for (int i = 0; i < 4; i++) begin
-        k[20+i] = b(28 + i);
-        k[24+i] = b(38 + i);
+        k[KEY_IP_SRC+i] = b(26 + i);
+        k[KEY_IP_DST+i] = b(30 + i);
       end
     end
-    for (int i = 0; i < 32; i++) key[8*i+:8] = k[i];
+    if (l4) begin
+      for (int i = 0; i < 2; i++) begin
+        k[KEY_SRC_PORT+i] = b(34 + i);
+        k[KEY_DST_PORT+i] = b(36 + i);
+      end
+    end
+    if (arp) begin
+      k[KEY_IP_PROTO] = b(21);
+      for (int i = 0; i < 4; i++) begin
+        k[KEY_IP_SRC+i] = b(28 + i);
+        k[KEY_IP_DST+i] = b(38 + i);
+      end
+    end
+    for (int i = 0; i < KEY_LEN; i++) key[8*i+:8] = k[i];
   end
 
   logic unused;
