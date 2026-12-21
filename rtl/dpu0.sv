@@ -12,8 +12,8 @@ module dpu0 #(
     input  logic       clk,
     input  logic       rst_n,
     input  logic       ecpf_rst_n,
-    input  logic [7:0] fn_active,
-    input  logic [7:0] ecpf_fn_active,
+    input  pcie_pkg::fns_t fn_active,
+    input  pcie_pkg::fns_t ecpf_fn_active,
     output logic       busy,
     `PCIE_BAR0,
     `PCIE_DMA,
@@ -72,7 +72,7 @@ module dpu0 #(
   logic               cpu_rx_valid, cpu_rx_last, cpu_tx_valid, cpu_tx_last, cpu_tx_ready;
   logic               cpu_rx_room;
   logic [HOST_NF-1:0] host_rx_room;
-  logic [2:0]         host_rx_fn, host_tx_fn;
+  pcie_pkg::fn_t      host_rx_fn, host_tx_fn;
   logic [6:0]         host_rx_bytes, host_tx_bytes, cpu_rx_bytes, cpu_tx_bytes;
   logic [511:0]       host_rx_data, host_tx_data, cpu_rx_data, cpu_tx_data;
   logic [31:0]        cpu_rx_tag, cpu_tx_tag;

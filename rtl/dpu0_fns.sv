@@ -23,7 +23,7 @@ module dpu0_fns
 ) (
     input  logic        clk,
     input  logic        rst_n,
-    input  logic [7:0]  fn_active,
+    input  pcie_pkg::fns_t fn_active,
     `PCIE_BAR0,
     `PCIE_DMA,
     `PCIE_MSIX,

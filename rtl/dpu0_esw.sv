@@ -44,13 +44,13 @@ module dpu0_esw
     output logic                   host_rx_last,
     output logic [6:0]             host_rx_bytes,
     output logic [511:0]           host_rx_data,
-    output logic [2:0]             host_rx_fn,
+    output pcie_pkg::fn_t          host_rx_fn,
     input  logic [VPORTS-2:0]      host_rx_room,
     input  logic                   host_tx_valid,
     input  logic                   host_tx_last,
     input  logic [6:0]             host_tx_bytes,
     input  logic [511:0]           host_tx_data,
-    input  logic [2:0]             host_tx_fn,
+    input  pcie_pkg::fn_t          host_tx_fn,
     output logic                   host_tx_ready,
 
     output logic                   cpu_rx_valid,
@@ -461,7 +461,7 @@ module dpu0_esw
       .busy      (e_busy[CPU])
   );
 
-  assign host_rx_fn = 3'(host_q);
+  assign host_rx_fn = pcie_pkg::fn_t'(host_q);
   assign cpu_rx_tag = 32'(cpu_vport);
 
   rr_arb #(
