@@ -1,8 +1,8 @@
 //! The host's functions, a PF and its VFs, as their driver has them.
 
 use dpu0::Top;
-use ohm_sim::rc::Port;
-use ohm_sim::testing::vfs;
+use ohm_test::rc::Port;
+use ohm_test::vfs;
 use pci_host::Wire;
 use virtio_bindings::virtio_config::VIRTIO_F_SR_IOV;
 use virtio_bindings::virtio_ids::VIRTIO_ID_NET;

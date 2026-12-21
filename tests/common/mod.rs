@@ -1,8 +1,8 @@
 //! The eSwitch's vports and its CPU port as their drivers have them.
 
 use dpu0::Top;
-use ohm_sim::rc::Port;
-use ohm_sim::testing::vfs;
+use ohm_test::rc::Port;
+use ohm_test::vfs;
 use pci_host::{BAR0, Function, HOST, HOST_SIZE};
 use virtio_host::driver::net::Net;
 
