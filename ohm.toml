@@ -10,6 +10,7 @@ virtio_pci = { path = "../../ip/virtio_pci" }
 [chip]
 ethernet = true
 e2e = "chip-guest dpu host"
+driver = "../../drivers/dpu"
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [chip.pcie]
