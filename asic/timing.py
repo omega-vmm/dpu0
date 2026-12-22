@@ -9,10 +9,8 @@ netlist.py gives nets of many pins their buffers, and OpenSTA finds the
 longest paths: it is `sta`, on the PATH. A path between two blocks is in neither whole: --whole maps the
 chip as one, which takes some minutes.
 
-How Yosys maps a block changes its longest path by a tenth and more, either
-way. So it is mapped by each of RECIPES, the best is reported, and beside it
-what the others came to: a block that only one of them has in time is not to
-be counted on.
+The order Yosys happens to do its work in changes a block's longest path by a
+tenth, either way: one that only just makes it is not to be counted on.
 
 What is left out makes the chip look faster than it is: wires' resistance and
 true lengths, the clock's skew, variation on the chip, and crosstalk. So this
@@ -53,11 +51,7 @@ BLOCKS = {
 
 # abc's: restructured and mapped for depth, then sized for its loads. Its own
 # buffering makes chains of them, so netlist.py does that.
-SIZE = "topo;upsize,-D,{ps};dnsize,-D,{ps}"
-RECIPES = {
-    "dch": f"&get,-n;&st;&dch;&nf;&put;{SIZE}",
-    "if-synch2": f"&get,-n;&st;&if,-g,-K,6;&synch2;&nf;&put;{SIZE}",
-}
+MAP = "&get,-n;&st;&if,-g,-K,6;&synch2;&nf;&put;topo;upsize,-D,{ps};dnsize,-D,{ps}"
 
 
 def arguments():
@@ -72,7 +66,6 @@ def arguments():
     p.add_argument("--paths", type=int, default=12, help="paths to list of each block")
     p.add_argument("--nets", action="store_true", help="list the cells of each block's longest")
     p.add_argument("--whole", action="store_true", help="the chip as one")
-    p.add_argument("--recipe", action="append", choices=RECIPES, help="map by this one only")
     p.add_argument("--check", action="store_true", help="fail if a path is too long")
     p.add_argument("blocks", nargs="*", help=f"of {', '.join(BLOCKS)} (default: all)")
     return p.parse_args()
@@ -95,7 +88,7 @@ def library(orfs, corner, vt):
     return paths
 
 
-def map_block(yosys, read, block, recipe, tmp, libs, clock):
+def map_block(yosys, read, block, tmp, libs, clock):
     """The block's netlist of the library's cells, and its top module."""
     def module(b):
         return "{}$dpu0.{}".format(*BLOCKS[b][:2])
@@ -113,7 +106,7 @@ def map_block(yosys, read, block, recipe, tmp, libs, clock):
         "synth -flatten -run :fine", "opt -fast -full", "memory_map -attr !ram_block",
         "opt -full", "techmap -map +/techmap.v -map +/choices/kogge-stone.v",
         "opt -fast", f"dfflibmap -liberty {dff}", "opt -fast",
-        f"abc {comb} {unused} -script +{RECIPES[recipe].format(ps=int(clock))}", "setundef -zero",
+        f"abc {comb} {unused} -script +{MAP.format(ps=int(clock))}", "setundef -zero",
         "opt_clean -purge", f"write_json {netlist}",
     ])
     ran = subprocess.run([yosys, "-m", "slang", "-q", "-l", f"{tmp}/yosys.log", "-p", script],
@@ -185,32 +178,28 @@ def main():
         sys.exit("no sta on the PATH: install OpenSTA, https://github.com/parallaxsw/OpenSTA")
     limit = args.clock - args.margin
     blocks = ["chip"] if args.whole else args.blocks or list(BLOCKS)
-    recipes = args.recipe or list(RECIPES)
     cache = f"{CHIP}/target/asic"
     os.makedirs(cache, exist_ok=True)
 
-    def one(block, recipe):
+    def one(block):
         began = time.time()
         with tempfile.TemporaryDirectory(dir=cache) as tmp:
-            net = Netlist(*map_block(yosys, read, block, recipe, tmp, libs, args.clock), cells, args.vt)
+            net = Netlist(*map_block(yosys, read, block, tmp, libs, args.clock), cells, args.vt)
             paths, longest = time_block(sta, net, tmp, libs, args.clock)
         return paths, longest, net, time.time() - began
 
     late = False
     with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
-        runs = {b: {r: pool.submit(one, b, r) for r in recipes} for b in blocks}
-        for block, by in runs.items():
+        runs = {b: pool.submit(one, b) for b in blocks}
+        for block, run in runs.items():
             try:
-                done = {r: run.result() for r, run in by.items()}
+                paths, longest, net, took = run.result()
             except RuntimeError as e:
                 pool.shutdown(cancel_futures=True)
                 sys.exit(str(e))
-            best = min(done, key=lambda r: done[r][0][0][0])
-            paths, longest, net, took = done[best]
             over = sum(p[0] > limit for p in paths)
             late |= over > 0
-            others = ", ".join(f"{done[r][0][0][0]:.0f} by {r}" for r in done if r != best)
-            print(f"\n{block}: {paths[0][0]:.0f} ps by {best}{f' ({others})' if others else ''}, "
+            print(f"\n{block}: {paths[0][0]:.0f} ps, "
                   f"{1e3 / (paths[0][0] + args.margin):.2f} GHz with {args.margin:.0f} ps of margin; "
                   f"{over} of {len(paths)} register pairs over {limit:.0f} ps\n"
                   f"  {net.gates:,} gates, {net.buffers:,} buffers, {net.flops:,} flip-flops, "
