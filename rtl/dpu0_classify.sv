@@ -59,7 +59,7 @@ module dpu0_classify
   localparam int S_IN = 0, S_KEY = 1, S_RULE = 3, S_CONN = 7, S_AGAIN = 9, S_DEST = 10;
   // A command's counters are read, then those that are its taken, and then
   // their sums known, each half in a cycle.
-  localparam int S_COUNTS = S_AGAIN + 4, S_DONE = S_COUNTS + 3;
+  localparam int S_COUNTS = S_AGAIN + 6, S_DONE = S_COUNTS + 3;
 
   if (S_DEST + 1 != STAGES) begin : g_check
     $error("dpu0_pkg's CLASS_STAGES is %0d, not %0d", STAGES, S_DEST + 1);
