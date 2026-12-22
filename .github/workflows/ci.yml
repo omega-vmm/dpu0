@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The commit in each `uses:` of ohm's setup is the ohm dpu0 is built with.
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: omega-vmm/ohm/.github/actions/setup@212f46a3f0b8dd1ab9f015d0f8b553bc7c4d626e
+      - run: ohm check
+      - run: ohm synth
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: omega-vmm/ohm/.github/actions/setup@212f46a3f0b8dd1ab9f015d0f8b553bc7c4d626e
+      - run: ohm ci
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: check-logs
+          path: target/test/
+          if-no-files-found: ignore

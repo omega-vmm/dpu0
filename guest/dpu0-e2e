@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""dpu0-e2e SIDE: dpu0 from each side, `host` or `ecpf`.
+
+The DPU's OS, Ubuntu on link ecpf, has the eSwitch manager's driver, dpu,
+make a representor of each vport, names them as NVIDIA's DPU OS does, and
+bridges them with Open vSwitch, hardware offload on, as its default OVS
+bridge does. A frame missing in the eSwitch's flow table takes the slow path
+to OVS, which offloads a flow for those after it. Once the host is done, the
+flows offloaded each way between the host's PF and the uplink must have
+counted its pings, and OVS must have offloaded its flood of the host's ARP
+request.
+
+OVS takes UDP and TCP through conntrack, offloaded as NVIDIA's DPUs offload
+it: the host's messages to the machine's echo by each, and the echoes, once
+their connection is established, must go by it in hardware. The driver must
+then let go of its rules and connections, unbound from the eSwitch manager,
+without a kernel warning.
+
+The host's PF reaches the machine's tap through it, and its VFs come up."""
+
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEVICES = Path("/sys/bus/pci/devices")
+DRIVERS = Path("/sys/bus/pci/drivers")
+
+# The pings e2e-guest's virtio-net check sends.
+PINGS = 3 + 3 + 50
+# Of them, those a flow must have carried in hardware each way: all but the
+# first, which takes the slow path to OVS before it offloads a flow, and the
+# next, which may come before the flow is in hardware.
+MIN_OFFLOADED = PINGS - 2
+
+# The machine's echo, by UDP and TCP, on the host end of the chip's tap.
+ECHO = ("198.18.0.1", 7007)
+# The host's messages to it by each, a gap in seconds apart, over longer than
+# conntrack takes to offload a connection.
+MESSAGES = 40
+GAP = 0.1
+# Of a protocol's messages and their echoes, the frames that flows of
+# established connections must have forwarded in hardware: half, as those
+# before conntrack offloads the connection go by software.
+MIN_TRACKED = MESSAGES
+
+# The kernel's taints of an oops and of a warning.
+TAINTS = 1 << 7 | 1 << 9
+
+
+class Failure(Exception):
+    pass
+
+
+def say(line):
+    print(line, flush=True)
+
+
+def ensure(condition, why):
+    if not condition:
+        raise Failure(why)
+
+
+def expect(name, got, want):
+    ensure(got == want, f"{name}: got {got}, want {want}")
+    say(f"ok {name} = {got}")
+
+
+def until(what, done):
+    """What `done` returns once it is true, within 20 s."""
+    for _ in range(200):
+        if value := done():
+            return value
+        time.sleep(0.1)
+    raise Failure(f"timed out waiting for {what}")
+
+
+def run(*command):
+    subprocess.run(command, check=True)
+
+
+def output(*command):
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def attr(path):
+    return path.read_text().strip()
+
+
+def find(vendor, device):
+    """The PCI function of these IDs."""
+    for dev in sorted(DEVICES.iterdir()):
+        if (attr(dev / "vendor"), attr(dev / "device")) == (vendor, device):
+            return dev
+    raise Failure(f"no PCI device {vendor}:{device}")
+
+
+def driver(dev):
+    link = dev / "driver"
+    return link.resolve().name if link.exists() else ""
+
+
+def rebind(dev, name):
+    """Takes `dev` from its driver, and hands it to driver `name`."""
+    (dev / "driver_override").write_text(name)
+    if old := driver(dev):
+        (DRIVERS / old / "unbind").write_text(dev.name)
+    Path("/sys/bus/pci/drivers_probe").write_text(dev.name)
+
+
+def echoes(send, recv):
+    """The echoes of `MESSAGES` messages `send` sends and `recv` receives."""
+    count = 0
+    for i in range(MESSAGES):
+        message = i.to_bytes(8, "little")
+        send(message)
+        try:
+            count += recv(8) == message
+        except TimeoutError:
+            pass
+        time.sleep(GAP)
+    return count
+
+
+def host():
+    """The PF's network interface, then each VF's."""
+    pf = find("0x1af4", "0x1041")
+    run("e2e-guest", "virtio-net")
+    for name, kind in [("UDP", socket.SOCK_DGRAM), ("TCP", socket.SOCK_STREAM)]:
+        with socket.socket(socket.AF_INET, kind) as s:
+            s.connect(ECHO)
+            s.settimeout(1)
+            if kind == socket.SOCK_STREAM:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            recv = lambda n: s.recv(n, socket.MSG_WAITALL)
+            expect(f"echoes of {MESSAGES} messages by {name}", echoes(s.sendall, recv), MESSAGES)
+    vfs = int(attr(pf / "sriov_totalvfs"))
+    (pf / "sriov_numvfs").write_text(str(vfs))
+    for i in range(vfs):
+        vf = (pf / f"virtfn{i}").resolve(strict=True)
+        until("virtio-pci on each VF", lambda: driver(vf) == "virtio-pci")
+        ifc = until("a network interface", lambda: list(vf.glob("virtio*/net/*")))
+        say(f"ok {ifc[0].name} on VF {i}")
+
+
+def ecpf():
+    """The representors, by the names devlink gives their ports: the uplink's
+    p0, then the host's PF's and VFs', on controller 1."""
+    dev = find("0x1234", "0x0d01")
+    expect("driver", driver(dev), "dpu")
+    # Once more, from its removal.
+    rebind(dev, "dpu")
+    expect("driver once more", driver(dev), "dpu")
+    # Once udev has named the new representors.
+    run("udevadm", "settle")
+
+    switch = None
+    reps = []
+    for ifc in sorted((dev / "net").iterdir()):
+        port, on = attr(ifc / "phys_port_name"), attr(ifc / "phys_switch_id")
+        switch = switch or on
+        expect(f"{ifc.name}'s switch", on, switch)
+        name = bluefield_name(port)
+        run("ip", "link", "set", ifc.name, "name", name)
+        run("ip", "link", "set", name, "up")
+        say(f"ok {name} = representor of {port}")
+        reps.append(name)
+    for rep in ["p0", "pf0hpf"]:
+        ensure(rep in reps, f"no {rep} in {reps}")
+
+    # A flow idle for max-idle is removed, its counts with it.
+    run("ovs-vsctl", "set", "Open_vSwitch", ".",
+        "other_config:hw-offload=true", "other_config:max-idle=600000")
+    run("systemctl", "restart", "ovs-vswitchd")
+    # A lab's guest may have the bridge of a check before this one.
+    ports = [arg for rep in reps for arg in ["--", "add-port", "br0", rep]]
+    run("ovs-vsctl", "--if-exists", "del-br", "br0", "--", "add-br", "br0", *ports)
+    # The bridge's own port takes no floods: the eSwitch reaches the DPU's
+    # own stack only by its slow path, so a flood to it stays in software.
+    run("ovs-ofctl", "mod-port", "br0", "br0", "no-flood")
+    for proto in ["udp", "tcp"]:
+        for flow in [
+            f"table=0,priority=10,{proto},ct_state=-trk,actions=ct(table=1)",
+            f"table=1,{proto},ct_state=+trk+new,actions=ct(commit),NORMAL",
+            f"table=1,{proto},ct_state=+trk+est,actions=NORMAL",
+        ]:
+            run("ovs-ofctl", "add-flow", "br0", flow)
+    say(f"ok OVS bridge br0 of {', '.join(reps)}")
+
+    # ohm runs the host's side now, and says when it is done.
+    say("step ready")
+    ensure(any(line.strip() == "done" for line in sys.stdin), "ohm left before the host was done")
+
+    flows = output("ovs-appctl", "dpctl/dump-flows", "--names", "type=offloaded").splitlines()
+    for source, to in [("pf0hpf", "p0"), ("p0", "pf0hpf")]:
+        packets = offloaded(flows, source, to)
+        what = f"IPv4 flows offloaded from {source} to {to} counted {packets} frames"
+        ensure(packets >= MIN_OFFLOADED, f"{what}, not {MIN_OFFLOADED}")
+        say(f"ok {what}")
+    floods = sum("in_port(pf0hpf)" in f and "," in f.partition("actions:")[2] for f in flows)
+    ensure(floods > 0, "no flood from pf0hpf offloaded in\n" + "\n".join(flows))
+    say(f"ok floods offloaded from pf0hpf = {floods}")
+    for proto in ["udp", "tcp"]:
+        frames = sum(tracked(rep, proto) for rep in reps)
+        what = f"flows of established {proto} connections forwarded {frames} frames in hardware"
+        ensure(frames >= MIN_TRACKED, f"{what}, fewer than {MIN_TRACKED}")
+        say(f"ok {what}")
+    # Each ping would without offload; with it, those before a flow.
+    slow = int(attr(Path("/sys/class/net/pf0hpf/statistics/rx_packets")))
+    what = f"{slow} of the host PF's frames took the slow path"
+    ensure(slow < PINGS, f"{what}, not fewer than its {PINGS} pings")
+    say(f"ok {what}")
+
+    rebind(dev, "dpu")
+    expect("driver after its rules", driver(dev), "dpu")
+    if int(attr(Path("/proc/sys/kernel/tainted"))) & TAINTS:
+        raise Failure("the kernel warned:\n" + output("dmesg"))
+    say("ok no kernel warning")
+
+
+def bluefield_name(port):
+    """The name NVIDIA's DPU OS gives the representor of devlink port `port`."""
+    if port == "p0":
+        return port
+    function = re.fullmatch(r"c1pf0(vf\d+)?", port)
+    ensure(function, f"a representor of port {port}")
+    return "pf0" + (function[1] or "hpf")
+
+
+def offloaded(flows, source, to):
+    """The frames that IPv4 flows offloaded from `source` to `to` counted, of
+    the lines of `ovs-appctl dpctl/dump-flows --names`."""
+    return sum(
+        int(re.search(r"packets:(\d+)", f)[1])
+        for f in flows
+        if f"in_port({source})" in f and "eth_type(0x0800)" in f and f.endswith(f"actions:{to}")
+    )
+
+
+def tracked(rep, proto):
+    """The frames the tc rules on `rep` of established connections of `proto`
+    forwarded in hardware."""
+    filters = output("tc", "-s", "filter", "show", "dev", rep, "ingress")
+    return sum(
+        int(sent[1])
+        for f in filters.split("filter protocol")
+        if "ct_state +trk+est" in f and f"ip_proto {proto}" in f
+        if (sent := re.search(r"Sent hardware \d+ bytes (\d+) ", f))
+    )
+
+
+try:
+    {"host": host, "ecpf": ecpf}[sys.argv[1]]()
+except (Failure, OSError, subprocess.CalledProcessError) as e:
+    say(f"FAIL: {e}")
+    sys.exit(1)
