@@ -5,13 +5,10 @@
 
 mod common;
 
-use common::{Esw, HOST_FNS, POSTED, VPORTS, ecpf_driver, host_drivers};
-use dpu0::Top;
+use common::{Esw, HOST_FNS, POSTED, QDEPTH, VPORTS, doorbell, queue_frames};
 use dpu0::ecpf::regs::{VPORTS as VPORTS_REG, VPORTS_VPORTS_MASK};
-use ohm_test::rc::Port;
-use pci_host::{BAR0, pattern};
-use pcie_link::tlp::Request;
-use virtio_host::driver::net::{HDR_LEN, Net, TXQ};
+use pci_host::pattern;
+use virtio_host::driver::net::TXQ;
 
 #[test]
 fn the_eswitch_manager_has_a_queue_pair_and_a_controlq_and_counts_the_vports() {
@@ -137,10 +134,6 @@ fn a_host_link_reset_leaves_the_cpu_port() {
     assert_eq!(esw.packet_in(), Some((0, frame)));
 }
 
-/// The frames each vport's queue and the CPU port's hold, as `dpu0_pkg`
-/// has it.
-const QDEPTH: usize = 8;
-
 /// Lengths about the packet buffer's 64-byte beats.
 const SIZES: [usize; 9] = [14, 60, 63, 64, 65, 127, 128, 129, 1514];
 
@@ -223,20 +216,6 @@ fn a_frame_longer_than_a_slot_is_dropped() {
 const LONG_RESET: u64 = 100;
 
 impl Esw {
-    /// The host's link out of reset, and its drivers started again.
-    fn start_host(&mut self) {
-        let mut port = self.host[0].d.dev.function(0);
-        port.rc().release_link();
-        pci_host::enable_vfs(&mut port, HOST_FNS as u16 - 1);
-        self.host = host_drivers(&port);
-    }
-
-    /// The DPU's link reset, and its driver started again.
-    fn reset_ecpf(&mut self) {
-        self.ecpf.d.dev.rc().reset_link();
-        self.ecpf = ecpf_driver(self.ecpf.d.dev.function(0));
-    }
-
     /// The packet buffer has slots for a full queue of each of two vports.
     fn assert_buffer_is_whole(&mut self, when: &str) {
         let frames: Vec<_> = (0..QDEPTH as u64).map(|i| pattern(200 + i, 70)).collect();
@@ -254,28 +233,6 @@ impl Esw {
             }
         }
     }
-}
-
-/// The notification of queue `q`, to put on the link with others.
-fn doorbell(net: &mut Net<Port<Top>>, q: u16) -> Request {
-    let at = BAR0 + net.d.notify_offset(q);
-    let lane = at & 3;
-    Request::mem_wr(
-        net.d.dev.bar(at & !3),
-        0x3 << lane,
-        u32::from(q) << (8 * lane),
-    )
-}
-
-/// Puts `frames` on `net`'s transmitq and its notification on the link, to
-/// be sent in the cycles run next. Each has what goes ahead of it.
-fn queue_frames(net: &mut Net<Port<Top>>, head: &[u8], frames: &[Vec<u8>]) {
-    for frame in frames {
-        let buf = net.d.data(&[&[0; HDR_LEN], head, &frame[..]].concat(), 0);
-        net.d.add(TXQ, &[buf]);
-    }
-    let kick = doorbell(net, TXQ);
-    net.d.dev.rc().queue(&kick);
 }
 
 #[test]

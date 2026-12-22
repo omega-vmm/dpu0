@@ -4,7 +4,9 @@
 // until its frame is classified. An abort, the source's reset, drops the
 // frame coming in or waiting to be classified, its slot kept for the next;
 // for as long as it lasts the source neither takes a slot, which it would
-// lose, nor has a frame classified, which would give its slot away.
+// lose, nor has a frame classified, which would give its slot away. rst_n,
+// the eSwitch's reset, may come in the middle of a frame the source goes on
+// with: the rest of it is dropped.
 module dpu0_ingress
   import dpu0_pkg::*;
 (
@@ -36,6 +38,9 @@ module dpu0_ingress
     output logic             frame_drop,
     input  logic             classified,
 
+    // It has a slot, frame_desc's.
+    output logic             holds,
+
     output logic             busy
 );
 
@@ -46,7 +51,7 @@ module dpu0_ingress
   logic [BEAT_W:0]   beats_q;
   logic [LEN_W-1:0]  len_q;
   logic [2:0]        vport_q;
-  logic              drop_q;
+  logic              drop_q, mid_q;
   logic [511:0]      head_q;
 
   logic full, take;
@@ -62,6 +67,7 @@ module dpu0_ingress
   assign frame_desc = '{slot: slot_q, len: len_q, vport: vport_q};
   assign frame_head = head_q;
   assign frame_drop = drop_q;
+  assign holds      = state_q != I_ALLOC;
   // Without a slot, it has nothing to do until an abort is over.
   assign busy       = in_valid ||
                       (state_q == I_ALLOC ? !abort : state_q != I_DATA || beats_q != '0);
@@ -72,6 +78,12 @@ module dpu0_ingress
     beats_q <= '0;
     len_q   <= '0;
   endtask
+
+  // The source is in the middle of a frame.
+  always_ff @(posedge clk) begin
+    if (abort) mid_q <= 1'b0;
+    else if (take) mid_q <= !in_last;
+  end
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -86,6 +98,7 @@ module dpu0_ingress
           if (alloc_granted) begin
             slot_q <= alloc_slot;
             restart();
+            if (mid_q) state_q <= I_DROP;
           end
         end
 

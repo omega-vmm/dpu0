@@ -131,7 +131,7 @@ module dpu0 #(
       .eth_rx_valid(cpu_rx_valid), .eth_rx_last(cpu_rx_last), .eth_rx_bytes(cpu_rx_bytes),
       .eth_rx_data (cpu_rx_data),  .eth_rx_pair(3'd0),         .eth_rx_tag  (cpu_rx_tag),
       .eth_rx_room (cpu_rx_room),
-      .eth_rx_abort(1'b0),
+      .eth_rx_abort(!ecpf_rst_n),
       .eth_tx_valid(cpu_tx_valid), .eth_tx_last(cpu_tx_last), .eth_tx_bytes(cpu_tx_bytes),
       .eth_tx_data (cpu_tx_data),  .eth_tx_tag (cpu_tx_tag),   .eth_tx_ready(cpu_tx_ready),
       /* verilator lint_off PINCONNECTEMPTY */

@@ -20,8 +20,8 @@
 // its slot, which counts the queues and egresses it is still for; each
 // destination's dpu0_egress takes its frames out, the host's functions in
 // turn, each as it has room. A reset of the DPU's link loses every frame
-// here: the host's functions drop one it cuts off (dpu0), but on the uplink
-// its start runs into the next.
+// here: the host's functions drop one it cuts off, to them or from them, but
+// on the uplink its start runs into the next, and its rest is a frame.
 module dpu0_esw
   import dpu0_pkg::*;
 #(
@@ -108,7 +108,7 @@ module dpu0_esw
   logic [N-1:0][511:0]       in_data, head;
   logic [N-1:0][2:0]         in_vport;
   logic [N-1:0]              alloc, alloc_granted, wr, wr_granted, frame, frame_drop;
-  logic [N-1:0]              classified, in_busy;
+  logic [N-1:0]              classified, holds, in_busy;
   logic [N-1:0][BUF_W-1:0]   wr_addr;
   desc_t                     frame_desc[N];
   logic [SLOT_W-1:0]         alloc_slot;
@@ -119,7 +119,7 @@ module dpu0_esw
   assign in_data[UPLINK]  = eth_rx_data;
   assign in_vport[UPLINK] = 3'd0;
   assign in_drop[UPLINK]  = 1'b0;
-  assign abort[UPLINK]    = 1'b0;
+  assign abort[UPLINK]    = !ecpf_rst_n;
   assign eth_rx_ready     = in_ready[UPLINK];
 
   assign in_valid[HOST] = host_tx_valid;
@@ -137,7 +137,7 @@ module dpu0_esw
   assign in_data[CPU]  = cpu_tx_data;
   assign in_vport[CPU] = cpu_tx_tag[2:0];
   assign in_drop[CPU]  = cpu_tx_tag >= 32'(VPORTS);
-  assign abort[CPU]    = 1'b0;
+  assign abort[CPU]    = !ecpf_rst_n;
   assign cpu_tx_ready  = in_ready[CPU];
 
   for (genvar s = 0; s < N; s++) begin : g_in
@@ -163,6 +163,7 @@ module dpu0_esw
         .frame_head   (head[s]),
         .frame_drop   (frame_drop[s]),
         .classified   (classified[s]),
+        .holds        (holds[s]),
         .busy         (in_busy[s])
     );
   end
@@ -510,6 +511,41 @@ module dpu0_esw
   end
 
   assign busy = in_busy != '0 || kstate_q != K_FRAME || e_busy != '0;
+
+`ifndef SYNTHESIS
+  // The frames for which each queue holds each slot.
+  logic [SLOTS-1:0] queued[NQUEUES];
+
+  for (genvar q = 0; q < NQUEUES; q++) begin : g_queued
+    always_comb begin
+      queued[q] = '0;
+      for (int i = 0; i < QDEPTH; i++) begin
+        if (i < int'(count[q])) queued[q][g_q[q].u_q.mem_q[QP_W'(int'(g_q[q].u_q.rd_q)+i)].slot] = 1'b1;
+      end
+    end
+  end
+
+  dpu0_esw_check #(
+      .N      (N),
+      .NQUEUES(NQUEUES)
+  ) u_check (
+      .clk,
+      .rst_n     (ecpf_rst_n),
+      .free      (free_q),
+      .holds,
+      .frame_desc,
+      .classifies(kstate_q != K_FRAME),
+      .class_slot(cd_q.slot),
+      .queued,
+      .count,
+      .reads     (rd),
+      .rd_addr,
+      .refs      (refs_q)
+  );
+`else
+  logic unused_holds;
+  assign unused_holds = ^holds;
+`endif
 
   logic unused;
   assign unused = ^{uplink_q, uplink_vport, host_vport, cpu_q, hit_action.vports};
