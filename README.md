@@ -75,18 +75,19 @@ not scale yet.
 `asic/timing.py` estimates the timing before layout: Yosys maps each block to
 ASAP7, a predictive 7 nm library that no foundry makes, and OpenSTA finds its
 longest path. 1 GHz leaves 900 ps of a cycle, with 100 ps kept back. At 400g,
-in the typical corner, by the better and the worse of two synthesis recipes:
+in the typical corner:
 
 | | Longest path, ps |
 | --- | --- |
-| Flow table | 772, 808 |
-| eSwitch's buffers and queues | 831, 925 |
-| Classifier and counters | 885, 1,035 |
-| virtio-net, the host's | 1,330, 1,378 |
-| Virtqueue engine, the host's | 1,842, 1,876 |
+| Classifier and counters | 707 |
+| Flow table | 772 |
+| eSwitch's buffers and queues | 831 |
+| virtio-net, the host's | 1,378 |
+| Virtqueue engine, the host's | 1,745 |
 
-So the eSwitch is near 1 GHz, with nothing to spare, and the virtqueue engine
-makes about half of it. In the slow corner the classifier takes 1,381 ps. Wires'
+So the eSwitch is within 1 GHz, by less than the 10% or so that chance moves
+these, and the virtqueue engine makes about half of it. In the slow corner the
+eSwitch takes 1,301 ps, the flow table 1,162 and the classifier 1,101. Wires'
 true lengths and paths between blocks are not in these.
 
 ## License
