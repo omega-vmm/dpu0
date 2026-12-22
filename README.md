@@ -43,7 +43,7 @@ that match are forwarded, replicated, dropped and counted in hardware.
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
 | [`driver/flower.c`](driver/flower.c) | tc flower and conntrack offload |
 | [`tests/`](tests) | The RTL's tests, in Rust |
-| [`asic/timing.py`](asic/timing.py) | An estimate of the chip's timing in a 7 nm library, before layout |
+| [`asic/timing.py`](asic/timing.py) | An estimate of the chip's timing in a 7 nm library, before layout, by OpenSTA, which is to be on the `PATH` |
 | [`guest/dpu0-e2e`](guest/dpu0-e2e) | The lab's check, of Open vSwitch's offload from both sides |
 
 Each file's design notes are in its header comment.
@@ -72,9 +72,22 @@ target and not a timing result. That is measured at the chip's AXI port. The
 PCIe bridge's link side is 64 bits wide, about 64 Gb/s at that clock, and does
 not scale yet.
 
-`asic/timing.py` estimates the timing, before layout and in a typical corner;
-no other tool has checked it. By it the eSwitch's longest path is some 50 ps
-over what 1 GHz leaves, and the virtqueue engine makes about half of 1 GHz.
+`asic/timing.py` estimates the timing before layout: Yosys maps each block to
+ASAP7, a predictive 7 nm library that no foundry makes, and OpenSTA finds its
+longest path. 1 GHz leaves 900 ps of a cycle, with 100 ps kept back. At 400g,
+in the typical corner, by the better and the worse of two synthesis recipes:
+
+| | Longest path, ps |
+| --- | --- |
+| Flow table | 772, 808 |
+| eSwitch's buffers and queues | 831, 925 |
+| Classifier and counters | 885, 1,035 |
+| virtio-net, the host's | 1,330, 1,378 |
+| Virtqueue engine, the host's | 1,842, 1,876 |
+
+So the eSwitch is near 1 GHz, with nothing to spare, and the virtqueue engine
+makes about half of it. In the slow corner the classifier takes 1,381 ps. Wires'
+true lengths and paths between blocks are not in these.
 
 ## License
 
