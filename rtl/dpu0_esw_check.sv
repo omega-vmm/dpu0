@@ -21,6 +21,9 @@ module dpu0_esw_check
     // The egresses with beats still to read, and their next.
     input logic [N-1:0]                 reads,
     input logic [N-1:0][BUF_W-1:0]      rd_addr,
+    // The slots egresses are done with, not yet given back.
+    input logic [N-1:0]                 freeing,
+    input logic [N-1:0][SLOT_W-1:0]     free_slot,
     input logic [$clog2(NQUEUES+1)-1:0] refs[SLOTS]
 );
 
@@ -32,6 +35,7 @@ module dpu0_esw_check
       for (int q = 0; q < NQUEUES; q++) users[s] += int'(queued[q][s]);
       for (int e = 0; e < N; e++) begin
         users[s] += int'(reads[e] && rd_addr[e][BUF_W-1:BEAT_W] == SLOT_W'(s));
+        users[s] += int'(freeing[e] && free_slot[e] == SLOT_W'(s));
       end
       owners[s] = int'(free[s]) + int'(users[s] != 0);
       for (int c = 0; c < CLASS_STAGES; c++) begin

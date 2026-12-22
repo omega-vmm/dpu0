@@ -101,6 +101,8 @@ module dpu0_esw
   logic [N-1:0][INGRESS_SLOTS-1:0]             in_holds;
   logic [N-1:0][INGRESS_SLOTS-1:0][SLOT_W-1:0] in_slots;
   logic [N-1:0][BUF_W-1:0]   wr_addr;
+  logic [N-1:0][BANKS-1:0]   wr_bank;
+  logic [N-1:0][511:0]       wr_data;
   desc_t                     frame_desc[N];
   logic [SLOT_W-1:0]         alloc_slot;
 
@@ -149,6 +151,8 @@ module dpu0_esw
         .wr           (wr[s]),
         .wr_granted   (wr_granted[s]),
         .wr_addr      (wr_addr[s]),
+        .wr_bank      (wr_bank[s]),
+        .wr_data      (wr_data[s]),
         .frame        (frame[s]),
         .frame_desc   (frame_desc[s]),
         .frame_head   (head[s]),
@@ -183,7 +187,8 @@ module dpu0_esw
       .grant(alloc_granted)
   );
 
-  // The packet buffer: each bank's write port to an ingress in turn, and its
+  // The packet buffer: each bank's write port to an ingress in turn, whose
+  // beat is written the cycle after, long before its frame is read; and its
   // read port to an egress, whose beat it has the cycle after.
   logic [N-1:0]             rd, rd_granted;
   logic [N-1:0][BUF_W-1:0]  rd_addr;
@@ -191,14 +196,18 @@ module dpu0_esw
   logic [BANKS-1:0][511:0]  bank_rdata;
   logic [N-1:0][BANK_W-1:0] rd_bank_q;
   logic [N-1:0][511:0]      rd_data;
+  logic [N-1:0][511:0]      wr_data_q;
+
+  always_ff @(posedge clk) wr_data_q <= wr_data;
 
   for (genvar b = 0; b < BANKS; b++) begin : g_bank
     logic [N-1:0]      wr_req, rd_req;
-    logic [WORD_W-1:0] waddr, raddr;
+    logic [N-1:0]      bank_wr_q;
+    logic [WORD_W-1:0] waddr, waddr_q, raddr;
     logic [511:0]      wdata;
 
     for (genvar i = 0; i < N; i++) begin : g_req
-      assign wr_req[i] = wr[i] && bank(wr_addr[i]) == BANK_W'(b);
+      assign wr_req[i] = wr[i] && wr_bank[i][b];
       assign rd_req[i] = rd[i] && bank(rd_addr[i]) == BANK_W'(b);
     end
 
@@ -226,9 +235,14 @@ module dpu0_esw
       raddr = '0;
       for (int i = 0; i < N; i++) begin
         waddr |= {WORD_W{bank_wr[b][i]}} & word(wr_addr[i]);
-        wdata |= {512{bank_wr[b][i]}} & in_data[i];
+        wdata |= {512{bank_wr_q[i]}} & wr_data_q[i];
         raddr |= {WORD_W{bank_rd[b][i]}} & word(rd_addr[i]);
       end
+    end
+
+    always_ff @(posedge clk) begin
+      bank_wr_q <= bank_wr[b] & {N{ecpf_rst_n}};
+      waddr_q   <= waddr;
     end
 
     sdpram #(
@@ -236,8 +250,8 @@ module dpu0_esw
         .W    (512)
     ) u_buf (
         .clk,
-        .we   (bank_wr[b] != '0),
-        .waddr,
+        .we   (bank_wr_q != '0),
+        .waddr(waddr_q),
         .wdata,
         .re   (bank_rd[b] != '0),
         .raddr,
@@ -351,8 +365,8 @@ module dpu0_esw
     assign host_desc[f] = q_desc[1+f];
   end
 
-  logic [N-1:0]             free, e_busy;
-  logic [N-1:0][SLOT_W-1:0] free_slot;
+  logic [N-1:0]             free, free_q, e_busy;
+  logic [N-1:0][SLOT_W-1:0] free_slot, free_slot_q;
   logic [2:0]               uplink_vport, host_vport;
   logic [1:0]               host_q;
   logic [0:0]               uplink_q, cpu_q;
@@ -435,8 +449,8 @@ module dpu0_esw
 
   logic [$clog2(NQUEUES+1)-1:0] freed[SLOTS];
 
-  // Slots are given back once their last egress has read them, or by the
-  // classifier for a frame to nowhere.
+  // Slots are given back the cycle after their last egress has read them, or
+  // by the classifier for a frame to nowhere.
   always_comb begin
     give = '0;
     if (class_free) give[d.slot] = 1'b1;
@@ -446,11 +460,13 @@ module dpu0_esw
   always_comb begin
     for (int i = 0; i < SLOTS; i++) begin
       freed[i] = '0;
-      for (int e = 0; e < N; e++) if (free[e] && free_slot[e] == SLOT_W'(i)) freed[i] += 1'b1;
+      for (int e = 0; e < N; e++) if (free_q[e] && free_slot_q[e] == SLOT_W'(i)) freed[i] += 1'b1;
     end
   end
 
   always_ff @(posedge clk) begin
+    free_q      <= free & {N{ecpf_rst_n}};
+    free_slot_q <= free_slot;
     for (int i = 0; i < SLOTS; i++) refs_q[i] <= refs_q[i] - freed[i];
     if (routing) refs_q[d.slot] <= $bits(refs_q[0])'($countones(enq));
   end
@@ -461,11 +477,38 @@ module dpu0_esw
       BANKS > SLOT_BEATS || SLOT_BEATS % BANKS != 0) begin : g_check_sizes
     $error("SLOTS, QDEPTH, ENTRIES and BANKS are powers of two, BANKS up to %0d", SLOT_BEATS);
   end
-  if (NQUEUES * QDEPTH + N * INGRESS_SLOTS + CLASS_STAGES + N > SLOTS) begin : g_check
+  // An egress may have the slot it let go last, and its next frame's.
+  if (NQUEUES * QDEPTH + N * INGRESS_SLOTS + CLASS_STAGES + 2 * N > SLOTS) begin : g_check
     $error("frames may have no slot: SLOTS is %0d", SLOTS);
   end
 
 `ifndef SYNTHESIS
+  always_ff @(posedge clk) begin
+    for (int i = 0; i < N; i++) begin
+      assert (!ecpf_rst_n || !wr[i] || wr_bank[i] == BANKS'(1) << bank(wr_addr[i]))
+      else $error("ingress %0d writes to the wrong bank", i);
+    end
+  end
+
+  // A slot is not read while beats wait to be written to it, or are now.
+  for (genvar i = 0; i < N; i++) begin : g_written
+    logic [SLOT_W-1:0] now_q;
+    logic              now_valid_q;
+
+    always_ff @(posedge clk) begin
+      now_valid_q <= ecpf_rst_n && wr_granted[i];
+      now_q       <= wr_addr[i][BUF_W-1:BEAT_W];
+      for (int e = 0; e < N; e++) begin
+        assert (!ecpf_rst_n || !rd[e] ||
+                !(wr[i] && wr_addr[i][BUF_W-1:BEAT_W] == rd_addr[e][BUF_W-1:BEAT_W]) &&
+                !(!g_in[i].u_in.write_room_q &&
+                  g_in[i].u_in.write_behind_q.addr[BUF_W-1:BEAT_W] == rd_addr[e][BUF_W-1:BEAT_W]) &&
+                !(now_valid_q && now_q == rd_addr[e][BUF_W-1:BEAT_W]))
+        else $error("egress %0d reads a slot ingress %0d is writing", e, i);
+      end
+    end
+  end
+
   // The frames for which each queue holds each slot.
   logic [SLOTS-1:0] queued[NQUEUES];
 
@@ -493,6 +536,8 @@ module dpu0_esw
       .count,
       .reads     (rd),
       .rd_addr,
+      .freeing   (free_q),
+      .free_slot (free_slot_q),
       .refs      (refs_q)
   );
 `else
