@@ -49,7 +49,7 @@ Each file's design notes are in its header comment.
 ## Its size
 
 `[chip.params]` of [`ohm.toml`](ohm.toml) has the chip small, for simulation.
-`[chip.config.400g]` has the eSwitch of a 400 Gb/s uplink, and
+`[chip.config.400g]` has the eSwitch and virtqueues of a 400 Gb/s uplink, and
 `ohm --config 400g` checks, tests or synthesizes that:
 
 | | Small | 400g |
@@ -59,9 +59,16 @@ Each file's design notes are in its header comment.
 | Frames a queue holds | 8 | 32 |
 | Packet buffer, 2 KiB slots | 64 | 256 |
 | Its bandwidth each way, a cycle | 64 bytes | 256 bytes |
+| Descriptors a virtqueue has | 128 | 256 |
+| Chains of one under way at once | 4 | 128 |
 
-The driver reads the tables' sizes from the chip. The host's virtqueues do
-not scale yet: they take a chain at a time, whatever the size.
+The driver reads the tables' sizes from the chip.
+
+At 400g, 1,514-byte frames go through the switch both ways at once, one every
+31 cycles each way, with memory 500 cycles off: 400 Gb/s at 1 GHz, which is a
+target and not a timing result. That is measured at the chip's AXI port. The
+PCIe bridge's link side is 64 bits wide, about 64 Gb/s at that clock, and does
+not scale yet.
 
 ## License
 

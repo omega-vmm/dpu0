@@ -80,11 +80,13 @@ module dpu0_fns
   localparam int NQ    = ECPF ? 3 : 2;
   localparam int CTRLQ = 2;
 
-  logic                chain, op_ready, op_valid, op_write, fin, op_done, op_err;
-  logic                rs_valid, ws_valid, ws_ready, fn_busy;
+  logic                chain_valid, r_op_valid, r_op_ready, w_op_valid, w_op_ready;
+  logic                rs_valid, rs_end, rs_err, ws_valid, ws_ready, ws_end, ws_err, fn_busy;
+  logic [NF-1:0]       up;
   logic [NF*NQ-1:0]    want;
-  logic [15:0]         chain_queue;
-  logic [31:0]         chain_rlen, chain_wlen, op_off, op_len;
+  logic [15:0]         rs_queue, ws_queue;
+  virtio_pkg::chain_t  chain;
+  virtio_pkg::op_t     r_op, w_op;
   logic [DATA_W-1:0]   rs_data, ws_data;
 
   virtio_pci #(
@@ -98,6 +100,8 @@ module dpu0_fns
       .VECTORS  (VECTORS),
       .NQ       (NQ),
       .QSIZE    (QSIZE),
+      .CHAINS   (CHAINS),
+      .READS    (READS),
       .FEATURES (FEATURES),
       .DATA_W   (DATA_W)
   ) u_virtio (
@@ -105,76 +109,142 @@ module dpu0_fns
       .fn_active(fn_active[NF-1:0])
   );
 
-  // A chain is the controlq's or virtio_net's, which each take the
-  // virtqueue's operations in turn.
-  logic                ctrl, net_chain, net_op_valid, net_op_write, net_fin, net_ws_valid;
-  logic                ctrl_want, ctrl_op_valid, ctrl_op_write, ctrl_fin, ctrl_ws_valid;
-  logic                net_busy, ctrl_busy, eth_rx_ready;
+  logic                net_chain, net_rs_valid, net_rs_end, net_r_op_valid, net_r_op_ready;
+  logic                net_w_op_valid, net_w_op_ready, net_ws_valid, net_ws_ready, net_busy;
+  logic                eth_rx_ready;
   logic [2*NF-1:0]     net_want;
-  logic [31:0]         net_op_off, net_op_len, ctrl_op_off, ctrl_op_len;
-  logic [DATA_W-1:0]   net_ws_data, ctrl_ws_data;
-
-  assign ctrl      = ECPF && chain_queue == 16'(CTRLQ);
-  assign net_chain = chain && !ctrl;
-  assign want      = ECPF ? (NF*NQ)'({ctrl_want, net_want}) : (NF*NQ)'(net_want);
-  assign op_valid  = ctrl ? ctrl_op_valid : net_op_valid;
-  assign op_write  = ctrl ? ctrl_op_write : net_op_write;
-  assign op_off    = ctrl ? ctrl_op_off : net_op_off;
-  assign op_len    = ctrl ? ctrl_op_len : net_op_len;
-  assign fin       = ctrl ? ctrl_fin : net_fin;
-  assign ws_valid  = ctrl ? ctrl_ws_valid : net_ws_valid;
-  assign ws_data   = ctrl ? ctrl_ws_data : net_ws_data;
-  assign fn_busy   = net_busy || ctrl_busy;
+  virtio_pkg::op_t     net_r_op, net_w_op;
+  logic [DATA_W-1:0]   net_ws_data;
 
   virtio_net #(
-      .NP    (NF),
-      .TAG   (ECPF),
-      .DATA_W(DATA_W)
+      .NP       (NF),
+      .TAG      (ECPF),
+      .DATA_W   (DATA_W),
+      .TX_BEATS (TX_BEATS),
+      .RX_FRAMES(RX_FRAMES)
   ) u_net (
       .*,
-      .want    (net_want),
-      .chain   (net_chain),
-      .op_valid(net_op_valid),
-      .op_write(net_op_write),
-      .op_off  (net_op_off),
-      .op_len  (net_op_len),
-      .fin     (net_fin),
-      .ws_valid(net_ws_valid),
-      .ws_data (net_ws_data),
-      .busy    (net_busy)
+      .want       (net_want),
+      .chain_valid(net_chain),
+      .r_op_valid (net_r_op_valid),
+      .r_op_ready (net_r_op_ready),
+      .r_op       (net_r_op),
+      .rs_valid   (net_rs_valid),
+      .rs_end     (net_rs_end),
+      .w_op_valid (net_w_op_valid),
+      .w_op_ready (net_w_op_ready),
+      .w_op       (net_w_op),
+      .ws_valid   (net_ws_valid),
+      .ws_ready   (net_ws_ready),
+      .ws_data    (net_ws_data),
+      .busy       (net_busy)
   );
 
   if (ECPF) begin : g_ctrl
+    // The controlq's chains are dpu0_ctrl's, one at a time, on an engine it
+    // shares with virtio_net.
+    logic              one_chain, op_valid, op_ready, op_write, op_done, op_err, fin, ctrl_busy;
+    logic              one_rs_valid, one_ws_valid, one_ws_ready, ctrl_want, ctrl_chain;
+    logic              c_r_op_valid, c_r_op_ready, c_w_op_valid, c_w_op_ready, c_ws_valid;
+    logic              c_ws_ready;
+    logic [NQ-1:0]     ctrl_wants;
+    logic [31:0]       chain_rlen, chain_wlen, op_off, op_len;
+    logic [DATA_W-1:0] one_ws_data, c_ws_data;
+    virtio_pkg::op_t   c_r_op, c_w_op;
+
+    assign ctrl_chain   = chain.at.qid == 16'(CTRLQ);
+    assign net_chain    = chain_valid && !ctrl_chain;
+    assign net_rs_valid = rs_valid && rs_queue != 16'(CTRLQ);
+    assign net_rs_end   = rs_end && rs_queue != 16'(CTRLQ);
+    assign want         = ctrl_wants | NQ'(net_want);
+    assign fn_busy      = net_busy || ctrl_busy || one_chain;
+
+    virtio_serial #(
+        .NF    (NF),
+        .NQ    (NQ),
+        .DATA_W(DATA_W)
+    ) u_serial (
+        .*,
+        .vq_want       (ctrl_wants),
+        .vq_chain_valid(chain_valid && ctrl_chain),
+        .vq_chain      (chain),
+        .r_op_valid    (c_r_op_valid),
+        .r_op_ready    (c_r_op_ready),
+        .r_op          (c_r_op),
+        .vq_rs_valid   (rs_valid),
+        .w_op_valid    (c_w_op_valid),
+        .w_op_ready    (c_w_op_ready),
+        .w_op          (c_w_op),
+        .vq_ws_valid   (c_ws_valid),
+        .vq_ws_ready   (c_ws_ready),
+        .vq_ws_data    (c_ws_data),
+        .want          ({ctrl_want, 2'b00}),
+        .chain         (one_chain),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .chain_queue   (),
+        /* verilator lint_on PINCONNECTEMPTY */
+        .rs_valid      (one_rs_valid),
+        .ws_valid      (one_ws_valid),
+        .ws_ready      (one_ws_ready),
+        .ws_data       (one_ws_data)
+    );
+
     dpu0_ctrl #(
         .VPORTS(VPORTS),
         .DATA_W(DATA_W)
     ) u_ctrl (
         .*,
         .want    (ctrl_want),
-        .chain   (chain && ctrl),
-        .op_valid(ctrl_op_valid),
-        .op_write(ctrl_op_write),
-        .op_off  (ctrl_op_off),
-        .op_len  (ctrl_op_len),
-        .fin     (ctrl_fin),
-        .ws_valid(ctrl_ws_valid),
-        .ws_data (ctrl_ws_data),
+        .chain   (one_chain),
+        .rs_valid(one_rs_valid),
+        .ws_valid(one_ws_valid),
+        .ws_ready(one_ws_ready),
+        .ws_data (one_ws_data),
         .busy    (ctrl_busy)
     );
+
+    virtio_share #(
+        .DATA_W(DATA_W)
+    ) u_share (
+        .*,
+        .a_r_op_valid(c_r_op_valid),
+        .a_r_op_ready(c_r_op_ready),
+        .a_r_op      (c_r_op),
+        .a_w_op_valid(c_w_op_valid),
+        .a_w_op_ready(c_w_op_ready),
+        .a_w_op      (c_w_op),
+        .a_ws_valid  (c_ws_valid),
+        .a_ws_ready  (c_ws_ready),
+        .a_ws_data   (c_ws_data),
+        .b_r_op_valid(net_r_op_valid),
+        .b_r_op_ready(net_r_op_ready),
+        .b_r_op      (net_r_op),
+        .b_w_op_valid(net_w_op_valid),
+        .b_w_op_ready(net_w_op_ready),
+        .b_w_op      (net_w_op),
+        .b_ws_valid  (net_ws_valid),
+        .b_ws_ready  (net_ws_ready),
+        .b_ws_data   (net_ws_data)
+    );
   end else begin : g_no_ctrl
-    assign ctrl_want     = 1'b0;
-    assign ctrl_op_valid = 1'b0;
-    assign ctrl_op_write = 1'b0;
-    assign ctrl_op_off   = '0;
-    assign ctrl_op_len   = '0;
-    assign ctrl_fin      = 1'b0;
-    assign ctrl_ws_valid = 1'b0;
-    assign ctrl_ws_data  = '0;
-    assign ctrl_busy     = 1'b0;
-    assign cmd           = '0;
+    assign net_chain      = chain_valid;
+    assign net_rs_valid   = rs_valid;
+    assign net_rs_end     = rs_end;
+    assign want           = (NF*NQ)'(net_want);
+    assign fn_busy        = net_busy;
+    assign r_op_valid     = net_r_op_valid;
+    assign net_r_op_ready = r_op_ready;
+    assign r_op           = net_r_op;
+    assign w_op_valid     = net_w_op_valid;
+    assign net_w_op_ready = w_op_ready;
+    assign w_op           = net_w_op;
+    assign ws_valid       = net_ws_valid;
+    assign net_ws_ready   = ws_ready;
+    assign ws_data        = net_ws_data;
+    assign cmd            = '0;
   end
 
   logic unused;
-  assign unused = ^{fn_active, eth_rx_ready, cmd_result};
+  assign unused = ^{fn_active, eth_rx_ready, cmd_result, up, rs_queue, ws_queue, ws_end, ws_err};
 
 endmodule

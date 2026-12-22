@@ -2,18 +2,23 @@
 
 #![allow(dead_code, reason = "each test uses some of it")]
 
-use dpu0::Top;
 use ohm_test::rc::Port;
 use ohm_test::vfs;
+use ohm_test::wide::On;
 use pci_host::{BAR0, Function, HOST, HOST_SIZE};
 use pcie_link::tlp::Request;
 use virtio_host::driver::net::{HDR_LEN, Net, TXQ};
+
+/// The chip, on a host as wide as it is when a test says so.
+type Top = On<dpu0::Top>;
 
 pub(crate) const HOST_FNS: usize = 3;
 pub(crate) const VPORTS: u16 = 1 + HOST_FNS as u16;
 pub(crate) const POSTED: usize = 4;
 /// The frames each vport's queue and the CPU port's hold.
 pub(crate) const QDEPTH: usize = dpu0::params::QDEPTH as usize;
+/// The frames held for a function past its queue.
+pub(crate) const HELD: usize = dpu0::params::RX_FRAMES as usize;
 /// The CPU port's tag ahead of each frame, as `dpu0_esw` has it.
 const TAG_LEN: usize = 4;
 
@@ -97,13 +102,18 @@ pub(crate) fn doorbell(net: &mut Net<Port<Top>>, q: u16) -> Request {
     )
 }
 
-/// Puts `frames` on `net`'s transmitq and its notification on the link, to
-/// be sent in the cycles run next. Each has what goes ahead of it.
-pub(crate) fn queue_frames(net: &mut Net<Port<Top>>, head: &[u8], frames: &[Vec<u8>]) {
+/// Puts `frames` on `net`'s transmitq, each with what goes ahead of it.
+pub(crate) fn add_frames(net: &mut Net<Port<Top>>, head: &[u8], frames: &[Vec<u8>]) {
     for frame in frames {
         let buf = net.d.data(&[&[0; HDR_LEN], head, &frame[..]].concat(), 0);
         net.d.add(TXQ, &[buf]);
     }
+}
+
+/// Puts `frames` on `net`'s transmitq and its notification on the link, to
+/// be sent in the cycles run next. Each has what goes ahead of it.
+pub(crate) fn queue_frames(net: &mut Net<Port<Top>>, head: &[u8], frames: &[Vec<u8>]) {
+    add_frames(net, head, frames);
     let kick = doorbell(net, TXQ);
     net.d.dev.rc().queue(&kick);
 }
