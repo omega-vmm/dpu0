@@ -8,6 +8,10 @@ package dpu0_pkg;
   localparam int QDEPTH  = dpu0_params_pkg::QDEPTH;
   localparam int SLOTS   = dpu0_params_pkg::SLOTS;
   localparam int BANKS   = dpu0_params_pkg::BANKS;
+  localparam int CHAINS    = dpu0_params_pkg::CHAINS;
+  localparam int READS     = dpu0_params_pkg::READS;
+  localparam int TX_BEATS  = dpu0_params_pkg::TX_BEATS;
+  localparam int RX_FRAMES = dpu0_params_pkg::RX_FRAMES;
 
   localparam logic [63:0] FEATURES = virtio_pkg::F_PLATFORM;
 

@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Esw, HOST_FNS, POSTED, QDEPTH, VPORTS, doorbell, queue_frames};
+use common::{Esw, HELD, HOST_FNS, POSTED, QDEPTH, VPORTS, doorbell, queue_frames};
 use dpu0::ecpf::regs::{VPORTS as VPORTS_REG, VPORTS_VPORTS_MASK};
 use pci_host::pattern;
 use virtio_host::driver::net::TXQ;
@@ -188,8 +188,8 @@ fn packet_ins_wait_in_their_queue_for_buffers() {
 #[test]
 fn a_full_queue_drops() {
     let mut esw = Esw::new();
-    // The host function's buffers, the frame it holds, and its queue.
-    let room = POSTED + 1 + QDEPTH;
+    // The host function's buffers, the frames held for it, and its queue.
+    let room = POSTED + HELD + QDEPTH;
     let frames: Vec<_> = (0..room as u64 + 2).map(|i| pattern(100 + i, 70)).collect();
     for frame in &frames {
         assert!(esw.packet_out(1, frame).is_empty());
@@ -224,14 +224,14 @@ impl Esw {
         let frames: Vec<_> = (0..QDEPTH as u64).map(|i| pattern(200 + i, 70)).collect();
         let filler = pattern(199, 70);
         for vport in [2, 3] {
-            // Its buffers and the frame it holds, then its queue.
-            for frame in std::iter::repeat_n(&filler, POSTED + 1).chain(&frames) {
+            // Its buffers and the frames held for it, then its queue.
+            for frame in std::iter::repeat_n(&filler, POSTED + HELD).chain(&frames) {
                 self.packet_out(vport, frame);
             }
         }
         for f in [1, 2] {
-            self.host[f].post(QDEPTH + 1);
-            for frame in std::iter::repeat_n(&filler, POSTED + 1).chain(&frames) {
+            self.host[f].post(QDEPTH + HELD);
+            for frame in std::iter::repeat_n(&filler, POSTED + HELD).chain(&frames) {
                 assert_eq!(self.host[f].recv().as_ref(), Some(frame), "{when}");
             }
         }
@@ -267,9 +267,11 @@ fn a_host_reset_at_any_cycle_of_its_frames_loses_only_them() {
     let mut most = 0;
     for at in 0..260 {
         let mut esw = Esw::new();
-        // The CPU port's buffers and the frame it holds, so that those after
+        // The CPU port's buffers and the frames held for it, so that those after
         // wait in its queue.
-        let first: Vec<_> = (0..=POSTED as u64).map(|i| pattern(i, 90)).collect();
+        let first: Vec<_> = (0..(POSTED + HELD) as u64)
+            .map(|i| pattern(i, 90))
+            .collect();
         for frame in &first {
             esw.host[1].send(frame);
         }
