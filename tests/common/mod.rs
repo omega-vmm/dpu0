@@ -1,14 +1,20 @@
 //! The eSwitch's vports and its CPU port as their drivers have them.
 
+#![allow(dead_code, reason = "each test uses some of it")]
+
 use dpu0::Top;
 use ohm_test::rc::Port;
 use ohm_test::vfs;
 use pci_host::{BAR0, Function, HOST, HOST_SIZE};
-use virtio_host::driver::net::Net;
+use pcie_link::tlp::Request;
+use virtio_host::driver::net::{HDR_LEN, Net, TXQ};
 
 pub(crate) const HOST_FNS: usize = 3;
 pub(crate) const VPORTS: u16 = 1 + HOST_FNS as u16;
 pub(crate) const POSTED: usize = 4;
+/// The frames each vport's queue and the CPU port's hold, as `dpu0_pkg`
+/// has it.
+pub(crate) const QDEPTH: usize = 8;
 /// The CPU port's tag ahead of each frame, as `dpu0_esw` has it.
 const TAG_LEN: usize = 4;
 
@@ -19,21 +25,32 @@ pub(crate) struct Esw {
     pub(crate) ecpf: Net<Port<Top>>,
 }
 
+/// The driver of each of the host's functions, on `host`'s link, with a
+/// share of its RAM.
+pub(crate) fn host_drivers(host: &Port<Top>) -> Vec<Net<Port<Top>>> {
+    (0..HOST_FNS)
+        .map(|f| {
+            let ram = HOST + f as u64 * HOST_SIZE / HOST_FNS as u64;
+            let mut net = Net::new_in(host.function(f as u8), ram);
+            net.post(POSTED);
+            net
+        })
+        .collect()
+}
+
+pub(crate) fn ecpf_driver(ecpf: Port<Top>) -> Net<Port<Top>> {
+    let mut net = Net::new(ecpf);
+    net.post(POSTED);
+    net
+}
+
 impl Esw {
     pub(crate) fn new() -> Self {
         let [host, ecpf]: [Port<Top>; 2] = vfs().try_into().unwrap();
-        // Each of the host's drivers has a share of its RAM.
-        let host = (0..HOST_FNS)
-            .map(|f| {
-                let ram = HOST + f as u64 * HOST_SIZE / HOST_FNS as u64;
-                let mut net = Net::new_in(host.function(f as u8), ram);
-                net.post(POSTED);
-                net
-            })
-            .collect();
-        let mut ecpf = Net::new(ecpf);
-        ecpf.post(POSTED);
-        Self { host, ecpf }
+        Self {
+            host: host_drivers(&host),
+            ecpf: ecpf_driver(ecpf),
+        }
     }
 
     /// The eSwitch manager's register at `at`.
@@ -54,4 +71,40 @@ impl Esw {
         let [lo, hi] = vport.to_le_bytes();
         self.ecpf.send(&[&[lo, hi, 0, 0][..], frame].concat())
     }
+
+    /// The host's link out of reset, and its drivers started again.
+    pub(crate) fn start_host(&mut self) {
+        let mut port = self.host[0].d.dev.function(0);
+        port.rc().release_link();
+        pci_host::enable_vfs(&mut port, HOST_FNS as u16 - 1);
+        self.host = host_drivers(&port);
+    }
+
+    /// The DPU's link reset, and its driver started again.
+    pub(crate) fn reset_ecpf(&mut self) {
+        self.ecpf.d.dev.rc().reset_link();
+        self.ecpf = ecpf_driver(self.ecpf.d.dev.function(0));
+    }
+}
+
+/// The notification of queue `q`, to put on the link with others.
+pub(crate) fn doorbell(net: &mut Net<Port<Top>>, q: u16) -> Request {
+    let at = BAR0 + net.d.notify_offset(q);
+    let lane = at & 3;
+    Request::mem_wr(
+        net.d.dev.bar(at & !3),
+        0x3 << lane,
+        u32::from(q) << (8 * lane),
+    )
+}
+
+/// Puts `frames` on `net`'s transmitq and its notification on the link, to
+/// be sent in the cycles run next. Each has what goes ahead of it.
+pub(crate) fn queue_frames(net: &mut Net<Port<Top>>, head: &[u8], frames: &[Vec<u8>]) {
+    for frame in frames {
+        let buf = net.d.data(&[&[0; HDR_LEN], head, &frame[..]].concat(), 0);
+        net.d.add(TXQ, &[buf]);
+    }
+    let kick = doorbell(net, TXQ);
+    net.d.dev.rc().queue(&kick);
 }

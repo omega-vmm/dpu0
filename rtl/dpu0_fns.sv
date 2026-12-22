@@ -5,8 +5,9 @@
 // (virtio_pci): each its own register block, the host's (dpu0_regs) or the
 // eSwitch manager's (dpu0_ecpf_regs), and a virtio-net queue pair, whose
 // frames are on eth_* with its function on eth_*_pair and its room on
-// eth_rx_room; the eSwitch manager's carry the CPU port's tag, eth_*_tag,
-// and it has a controlq after them, the flow table's commands (dpu0_ctrl).
+// eth_rx_room, dropping one cut off by eth_rx_abort; the eSwitch manager's
+// carry the CPU port's tag, eth_*_tag, and it has a controlq after them, the
+// flow table's commands (dpu0_ctrl).
 module dpu0_fns
   import dpu0_pkg::*;
 #(
@@ -29,6 +30,7 @@ module dpu0_fns
     `PCIE_MSIX,
     `PCIE_CFG_EXT,
 
+    input  logic         eth_rx_abort,
     input  logic         eth_rx_valid,
     input  logic         eth_rx_last,
     input  logic [6:0]   eth_rx_bytes,

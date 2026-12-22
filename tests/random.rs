@@ -1,0 +1,411 @@
+//! Frames between every place at once, at random times, with the host's
+//! memory slow and the links stalling: each comes whole, once and in order
+//! wherever its rule sends it, and nowhere else, and is counted. Then the
+//! same with queues overrun, and with either link or both reset at random,
+//! which may lose frames but not change them. The RTL checks the packet buffer's slots all the while
+//! (`dpu0_esw_check`).
+
+mod common;
+
+use common::{Esw, HOST_FNS, QDEPTH, VPORTS, doorbell};
+use pci_host::pattern;
+use pcie_link::tlp::Request;
+use std::collections::HashMap;
+use virtio_host::driver::net::{HDR_LEN, TXQ};
+
+/// Places frames go: each vport, then the CPU port.
+const PLACES: usize = VPORTS as usize + 1;
+const CPU: usize = PLACES - 1;
+const UPLINK: usize = 0;
+
+const CTRLQ: u16 = 2;
+/// `dpu0_ctrl`'s commands on the flow table: a rule's length and actions.
+const SET: u8 = 0;
+const READ: u8 = 2;
+const RULE_LEN: usize = 72;
+const DROP: u8 = 1;
+const COUNTERS_LEN: usize = 16;
+
+/// The vports each rule forwards to, none to drop. Rule i matches the
+/// destination MAC address `mac(i)`; one past them misses, to the CPU port.
+const RULES: [&[usize]; 5] = [&[1], &[2], &[0, 3], &[], &[0, 1, 2, 3]];
+const MISS: usize = RULES.len();
+
+const fn mac(rule: usize) -> [u8; 6] {
+    [2, 0, 0, 0, 0, rule as u8]
+}
+
+/// Where in a frame its number is.
+const ID: usize = 14;
+
+/// xorshift64*.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+    }
+
+    fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
+    }
+}
+
+/// A frame sent: from a vport or the CPU port, to these places.
+struct Sent {
+    from: usize,
+    to: Vec<usize>,
+    /// The rules may go before it is looked up, and it miss.
+    may_miss: bool,
+    bytes: Vec<u8>,
+}
+
+struct Bench {
+    esw: Esw,
+    rng: Rng,
+    sent: Vec<Sent>,
+    /// Each place's frames, by number.
+    got: Vec<Vec<usize>>,
+    /// What each rule is to have counted: frames and bytes.
+    counts: [(u64, u64); RULES.len()],
+    /// Each host function's doorbell, then the CPU port's.
+    doorbells: Vec<Request>,
+}
+
+impl Bench {
+    fn new(seed: u64) -> Self {
+        let mut b = Self {
+            esw: Esw::new(),
+            rng: Rng(seed + 1),
+            sent: Vec::new(),
+            got: vec![Vec::new(); PLACES],
+            counts: Default::default(),
+            doorbells: Vec::new(),
+        };
+        b.find_doorbells();
+        b.install();
+        b
+    }
+
+    fn find_doorbells(&mut self) {
+        let esw = &mut self.esw;
+        let nets = esw.host.iter_mut().chain([&mut esw.ecpf]);
+        self.doorbells = nets.map(|net| doorbell(net, TXQ)).collect();
+    }
+
+    fn command(&mut self, cmd: &[u8], result: usize) -> Vec<u8> {
+        let d = &mut self.esw.ecpf.d;
+        let bufs = [d.data(cmd, 0), d.buffer(result + 1, true)];
+        assert_eq!(d.run(CTRLQ, &bufs) as usize, result + 1);
+        let out = d.mem(bufs[1].addr, result + 1);
+        assert_eq!(out[result], 0, "VIRTIO_NET_OK");
+        out
+    }
+
+    fn install(&mut self) {
+        for (i, vports) in RULES.iter().enumerate() {
+            let mut cmd = [0; RULE_LEN];
+            (cmd[1], cmd[2]) = (SET, i as u8);
+            if vports.is_empty() {
+                cmd[4] = DROP;
+            }
+            cmd[6] = vports.iter().map(|v| 1 << v).sum();
+            // The key's destination MAC address, and its mask.
+            cmd[10..16].copy_from_slice(&mac(i));
+            cmd[42..48].fill(0xff);
+            self.command(&cmd, 0);
+        }
+        self.counts = Default::default();
+    }
+
+    /// Makes the bench as slow as it may be for a while.
+    fn weather(&mut self) {
+        let latency = self.rng.pick(&[0, 1, 30, 120]);
+        let stalls: [fn(u64) -> bool; 4] = [
+            |_| false,
+            |c| c % 2 == 0,
+            |c| c % 7 < 3,
+            |c| c.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 62 == 0,
+        ];
+        let stall = self.rng.pick(&stalls);
+        let mut rc = self.esw.ecpf.d.dev.rc();
+        rc.set_latency(latency);
+        rc.set_stalls(stall);
+    }
+
+    /// A frame from `from`, by a random rule of `rules`; from the CPU port,
+    /// to that rule's first place alone, by its tag.
+    fn frame(&mut self, from: usize, rules: &[usize]) -> Sent {
+        let rule = self.rng.pick(rules);
+        let mut to = RULES.get(rule).map_or(vec![CPU], |r| r.to_vec());
+        if from == CPU {
+            to = vec![self.rng.below(VPORTS.into())];
+            if !rules.contains(&2) {
+                // No rule here goes to the uplink, so neither does this.
+                to = vec![1 + self.rng.below(HOST_FNS)];
+            }
+        }
+        let len = self.rng.pick(&[18, 60, 63, 64, 65, 128, 129, 700, 1514]);
+        let mut bytes = pattern(self.sent.len() as u64 + 1, len);
+        bytes[..6].copy_from_slice(&mac(rule));
+        // An EtherType of no protocol the parser knows.
+        bytes[12..14].copy_from_slice(&[0x88, 0xb5]);
+        bytes[ID..ID + 4].copy_from_slice(&(self.sent.len() as u32).to_le_bytes());
+        Sent {
+            from,
+            to,
+            may_miss: false,
+            bytes,
+        }
+    }
+
+    /// Puts `f` where its source sends it from in the cycles run next.
+    fn send(&mut self, f: Sent) {
+        if f.from != CPU
+            && let Some((frames, bytes)) = self.counts.get_mut(usize::from(f.bytes[5]))
+        {
+            *frames += 1;
+            *bytes += f.bytes.len() as u64;
+        }
+        if f.from == UPLINK {
+            self.esw.ecpf.d.dev.rc().eth().push(f.bytes.clone());
+        } else {
+            let tag = [f.to.first().map_or(0, |&v| v as u8), 0, 0, 0];
+            let (net, tag) = match f.from {
+                CPU => (&mut self.esw.ecpf, &tag[..]),
+                f => (&mut self.esw.host[f - 1], &[][..]),
+            };
+            let chain = [&[0; HDR_LEN], tag, &f.bytes].concat();
+            let buf = net.d.data(&chain, 0);
+            net.d.add(TXQ, &[buf]);
+            let kick = &self.doorbells[f.from - 1];
+            net.d.dev.rc().queue(kick);
+        }
+        self.sent.push(f);
+    }
+
+    fn run_for(&mut self, most: usize) {
+        let cycles = self.rng.below(most) as u64;
+        self.esw.ecpf.d.dev.rc().run_for(cycles);
+    }
+
+    /// Runs until idle, and takes in what came to each place.
+    fn settle(&mut self) {
+        self.esw.ecpf.d.dev.rc().run();
+        let mut came: Vec<(usize, Vec<u8>)> = Vec::new();
+        let wire = self.esw.ecpf.d.dev.rc().eth().take();
+        came.extend(wire.into_iter().map(|f| (UPLINK, f)));
+        for f in 0..HOST_FNS {
+            let net = &mut self.esw.host[f];
+            let frames: Vec<_> = std::iter::from_fn(|| net.recv()).collect();
+            net.post(frames.len());
+            came.extend(frames.into_iter().map(|b| (1 + f, b)));
+            net.d.drain(TXQ);
+        }
+        let ins: Vec<_> = std::iter::from_fn(|| self.esw.packet_in()).collect();
+        self.esw.ecpf.post(ins.len());
+        self.esw.ecpf.d.drain(TXQ);
+        for (vport, bytes) in ins {
+            let from = self.sent[self.number(&bytes)].from;
+            assert_eq!(usize::from(vport), from, "the vport of a packet-in");
+            came.push((CPU, bytes));
+        }
+        for (place, bytes) in came {
+            let id = self.number(&bytes);
+            let f = &self.sent[id];
+            assert!(
+                f.to.contains(&place) || f.may_miss && place == CPU,
+                "frame {id} at {place}"
+            );
+            self.got[place].push(id);
+        }
+    }
+
+    /// Which frame sent `bytes` is, whole.
+    fn number(&self, bytes: &[u8]) -> usize {
+        assert!(bytes.len() >= ID + 4, "part of a frame: {bytes:x?}");
+        let id = u32::from_le_bytes(bytes[ID..ID + 4].try_into().unwrap()) as usize;
+        assert!(
+            self.sent.get(id).is_some_and(|f| f.bytes == bytes),
+            "not a frame sent: {bytes:x?}"
+        );
+        id
+    }
+
+    /// Every place has had each source's frames once, in order.
+    fn assert_in_order(&self) {
+        for (place, got) in self.got.iter().enumerate() {
+            let mut last = HashMap::new();
+            for &id in got {
+                let from = self.sent[id].from;
+                let before = last.insert(from, id);
+                assert!(
+                    before.is_none_or(|b| b < id),
+                    "at {place} from {from}: {id} after {before:?}"
+                );
+            }
+        }
+    }
+
+    /// Frames from every source, no more to a place than its queue holds,
+    /// so that none is lost.
+    fn lossless_round(&mut self) {
+        self.weather();
+        let first = self.sent.len();
+        let mut room = [QDEPTH; PLACES];
+        for _ in 0..24 {
+            let from = self.rng.below(PLACES);
+            let f = self.frame(from, &[0, 1, 2, 3, 4, MISS]);
+            if f.to.iter().any(|&p| room[p] == 0) {
+                continue;
+            }
+            f.to.iter().for_each(|&p| room[p] -= 1);
+            self.send(f);
+            self.run_for(60);
+        }
+        self.settle();
+        for (id, f) in self.sent.iter().enumerate().skip(first) {
+            for (place, got) in self.got.iter().enumerate() {
+                let want = usize::from(f.to.contains(&place));
+                let n = got.iter().filter(|&&g| g == id).count();
+                assert_eq!(n, want, "frame {id}, from {}, at {place}", f.from);
+            }
+        }
+        self.assert_in_order();
+    }
+
+    fn assert_counted(&mut self) {
+        for rule in 0..RULES.len() {
+            let out = self.command(&[0, READ, rule as u8, 0], COUNTERS_LEN);
+            let at = |i: usize| u64::from_le_bytes(out[i..i + 8].try_into().unwrap());
+            assert_eq!((at(0), at(8)), self.counts[rule], "rule {rule}'s counts");
+        }
+    }
+}
+
+/// `run` for each seed, on as many threads as there are; the seed that
+/// fails is in the message.
+fn for_seeds(n: u64, run: fn(u64)) {
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= n {
+                        break;
+                    }
+                    let failed = std::panic::catch_unwind(|| run(seed)).is_err();
+                    assert!(!failed, "seed {seed} failed");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn every_frame_comes_whole_once_and_in_order() {
+    for_seeds(32, |seed| {
+        let mut b = Bench::new(seed);
+        for f in 0..HOST_FNS {
+            b.esw.host[f].post(2 * QDEPTH);
+        }
+        b.esw.ecpf.post(2 * QDEPTH);
+        for _ in 0..12 {
+            b.lossless_round();
+        }
+        b.assert_counted();
+    });
+}
+
+#[test]
+fn overrun_queues_lose_frames_but_change_none() {
+    for_seeds(16, |seed| {
+        let mut b = Bench::new(seed);
+        for _ in 0..4 {
+            b.weather();
+            // Replicated for the most part, to more than the few buffers
+            // and the queue of each place take.
+            for _ in 0..60 {
+                let from = b.rng.below(PLACES);
+                let f = b.frame(from, &[2, 4, 4, MISS]);
+                b.send(f);
+                b.run_for(30);
+            }
+            b.settle();
+            // Those that waited for the buffers posted since.
+            b.settle();
+            b.settle();
+            b.assert_in_order();
+        }
+        for f in 0..HOST_FNS {
+            b.esw.host[f].post(2 * QDEPTH);
+        }
+        b.esw.ecpf.post(2 * QDEPTH);
+        b.settle();
+        b.lossless_round();
+    });
+}
+
+#[test]
+fn resets_lose_frames_but_change_none() {
+    for_seeds(48, |seed| {
+        let mut b = Bench::new(seed);
+        for _ in 0..6 {
+            b.weather();
+            let ecpf = b.rng.below(2) == 0;
+            // The host's link too, and out of reset after the DPU's.
+            let both = ecpf && b.rng.below(2) == 0;
+            // A reset of the DPU's link cuts frames on the uplink short,
+            // each way (dpu0_esw), so none are there for one.
+            let (sources, rules): (&[_], &[_]) = if ecpf {
+                (&[1, 2, 3, CPU], &[0, 1, MISS])
+            } else {
+                (&[UPLINK, 1, 2, 3, CPU], &[0, 1, 2, 3, 4, MISS])
+            };
+            let before = b.rng.below(20);
+            for i in 0..30 {
+                if i == before {
+                    let port = if ecpf { &b.esw.ecpf } else { &b.esw.host[0] };
+                    port.d.dev.rc().hold_link();
+                    if both {
+                        b.esw.host[0].d.dev.rc().hold_link();
+                    }
+                }
+                let from = b.rng.pick(sources);
+                // What the link in reset would send is not sent.
+                let held = i >= before && from != UPLINK && ((from == CPU) == ecpf || both);
+                if !held {
+                    let mut f = b.frame(from, rules);
+                    f.may_miss = ecpf && from != CPU;
+                    b.send(f);
+                }
+                b.run_for(40);
+            }
+            if ecpf {
+                b.esw.ecpf.d.dev.rc().release_link();
+                b.esw.reset_ecpf();
+                b.install();
+                if both {
+                    b.run_for(200);
+                    b.esw.start_host();
+                }
+            } else {
+                b.esw.start_host();
+            }
+            b.find_doorbells();
+            b.settle();
+            b.assert_in_order();
+        }
+        for f in 0..HOST_FNS {
+            b.esw.host[f].post(2 * QDEPTH);
+        }
+        b.esw.ecpf.post(2 * QDEPTH);
+        b.settle();
+        b.lossless_round();
+    });
+}

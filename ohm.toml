@@ -7,7 +7,7 @@ fifo = "0.1"
 rr_arb = "0.1"
 sdpram = "0.1"
 spram = "0.2"
-virtio_pci = "0.1"
+virtio_pci = "0.2"
 
 [chip]
 ethernet = true

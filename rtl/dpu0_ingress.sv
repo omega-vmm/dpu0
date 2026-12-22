@@ -1,8 +1,12 @@
 // A source's frames into the packet buffer (dpu0_esw): each into a slot, a
 // beat as the buffer's write port is granted, then classified. A frame
 // longer than a slot is dropped. A slot is the source's from its grant
-// until its frame is classified; an abort, the source's reset, drops the
-// frame coming in, its slot kept for the next.
+// until its frame is classified. An abort, the source's reset, drops the
+// frame coming in or waiting to be classified, its slot kept for the next;
+// for as long as it lasts the source neither takes a slot, which it would
+// lose, nor has a frame classified, which would give its slot away. rst_n,
+// the eSwitch's reset, may come in the middle of a frame the source goes on
+// with: the rest of it is dropped.
 module dpu0_ingress
   import dpu0_pkg::*;
 (
@@ -34,6 +38,9 @@ module dpu0_ingress
     output logic             frame_drop,
     input  logic             classified,
 
+    // It has a slot, frame_desc's.
+    output logic             holds,
+
     output logic             busy
 );
 
@@ -44,23 +51,26 @@ module dpu0_ingress
   logic [BEAT_W:0]   beats_q;
   logic [LEN_W-1:0]  len_q;
   logic [2:0]        vport_q;
-  logic              drop_q;
+  logic              drop_q, mid_q;
   logic [511:0]      head_q;
 
   logic full, take;
 
   assign full     = beats_q == (BEAT_W + 1)'(SLOT_BEATS);
-  assign alloc    = state_q == I_ALLOC;
+  assign alloc    = state_q == I_ALLOC && !abort;
   assign wr       = state_q == I_DATA && in_valid && !full;
   assign wr_addr  = {slot_q, beats_q[BEAT_W-1:0]};
   assign in_ready = state_q == I_DROP || (state_q == I_DATA && (full || wr_granted));
   assign take     = in_valid && in_ready;
 
-  assign frame      = state_q == I_CLASS;
+  assign frame      = state_q == I_CLASS && !abort;
   assign frame_desc = '{slot: slot_q, len: len_q, vport: vport_q};
   assign frame_head = head_q;
   assign frame_drop = drop_q;
-  assign busy       = in_valid || state_q != I_DATA || beats_q != '0;
+  assign holds      = state_q != I_ALLOC;
+  // Without a slot, it has nothing to do until an abort is over.
+  assign busy       = in_valid ||
+                      (state_q == I_ALLOC ? !abort : state_q != I_DATA || beats_q != '0);
 
   // The next frame's start, in the slot held.
   task automatic restart();
@@ -68,6 +78,12 @@ module dpu0_ingress
     beats_q <= '0;
     len_q   <= '0;
   endtask
+
+  // The source is in the middle of a frame.
+  always_ff @(posedge clk) begin
+    if (abort) mid_q <= 1'b0;
+    else if (take) mid_q <= !in_last;
+  end
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -82,6 +98,7 @@ module dpu0_ingress
           if (alloc_granted) begin
             slot_q <= alloc_slot;
             restart();
+            if (mid_q) state_q <= I_DROP;
           end
         end
 
