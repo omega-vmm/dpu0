@@ -4,7 +4,7 @@
 //   0     class: CLASS_TABLE, the flow table (dpu0_table), or CLASS_CT, the
 //         connection table (dpu0_ct)
 //   1     command: SET, DEL or READ
-//   2-3   entry
+//   2-3   entry, but for SET of a connection
 // and for SET, a rule, 72 bytes in all:
 //   4     action: ACTION_FORWARD, ACTION_DROP or ACTION_CT
 //   5     ACTION_CT's chain
@@ -14,13 +14,15 @@
 //   4     CONN_REPLY if its tuple is its reply's
 //   6-7   zone
 //   8-39  key, whose IPv4 protocol, addresses and ports are its tuple
-// SET puts it in the entry, its counters cleared; DEL takes the entry's
-// out; READ's result is the entry's counters, its frames then its bytes, 8
-// bytes each. The ack, VIRTIO_NET_OK or VIRTIO_NET_ERR, is the last byte
+// SET puts a rule in the entry, and a connection where the table has a place
+// for it, the one it has if it is there, its counters cleared; its result is
+// a connection's entry, 2 bytes. DEL takes the entry's out; READ's result is
+// the entry's counters, its frames then its bytes, 8 bytes each, which are
+// anything for a connection's entry never set. The ack, VIRTIO_NET_OK or VIRTIO_NET_ERR, is the last byte
 // written: after the result if the command was carried out, alone if not,
 // as for a class, command, entry, action or flag unknown, a forward to no
-// vport or one past the last, or a chain too short for the command or its
-// result. A chain with nothing writable is used as it is.
+// vport or one past the last, a connection without a place, or a chain too
+// short for the command or its result. A chain with nothing writable is used as it is.
 module dpu0_ctrl
   import dpu0_pkg::*;
 #(
@@ -49,8 +51,7 @@ module dpu0_ctrl
     output logic [DATA_W-1:0] ws_data,
 
     output cmd_t              cmd,
-    input  logic [63:0]       cmd_packets,
-    input  logic [63:0]       cmd_bytes,
+    input  cmd_result_t       cmd_result,
 
     output logic              busy
 );
@@ -60,20 +61,23 @@ module dpu0_ctrl
   localparam logic [7:0] ACTION_FORWARD = 8'd0, ACTION_DROP = 8'd1, ACTION_CT = 8'd2;
   localparam logic [7:0] CONN_REPLY = 8'h01;
   localparam logic [7:0] VIRTIO_NET_OK = 8'd0, VIRTIO_NET_ERR = 8'd1;
-  localparam int HEAD_LEN = 4, SET_LEN = 72, CONN_LEN = 40, READ_LEN = 16;
+  localparam int HEAD_LEN = 4, SET_LEN = 72, CONN_LEN = 40;
+  localparam int READ_LEN = 16, PLACE_LEN = 2;
   localparam int BEATS = (8 * SET_LEN + DATA_W - 1) / DATA_W;
 
   typedef enum logic [2:0] {C_IDLE, C_READ, C_DO, C_WRITE, C_FIN} state_t;
 
   state_t                   state_q;
-  logic                     issued_q, sent_q, ok_q, result_q;
+  logic                     issued_q, sent_q, ok_q;
+  // The result's length, and it.
+  logic [4:0]               len_q;
   logic [$clog2(BEATS):0]   beat_q;
   logic [BEATS*DATA_W-1:0]  cmd_q;
-  logic [127:0]             counts_q;
+  logic [127:0]             result_q;
 
   logic [7:0]  class_, command, action, flags;
   logic [15:0] entry, vports;
-  logic        ct, ok, rule_ok, conn_ok, read;
+  logic        ct, ok, rule_ok, conn_ok, read, place;
 
   assign class_  = cmd_q[7:0];
   assign command = cmd_q[15:8];
@@ -83,22 +87,24 @@ module dpu0_ctrl
   assign vports  = cmd_q[63:48];
   assign ct      = class_ == CLASS_CT;
   assign read    = command == READ;
+  assign place   = ct && command == SET;
   assign rule_ok = chain_rlen >= 32'(SET_LEN) &&
                    (action == ACTION_DROP || action == ACTION_CT ||
                     action == ACTION_FORWARD && vports != '0 && vports >> VPORTS == '0);
-  assign conn_ok = chain_rlen >= 32'(CONN_LEN) && (flags & ~CONN_REPLY) == '0;
+  assign conn_ok = chain_rlen >= 32'(CONN_LEN) && chain_wlen >= 32'(PLACE_LEN + 1) &&
+                   (flags & ~CONN_REPLY) == '0;
   assign ok      = chain_rlen >= 32'(HEAD_LEN) &&
                    (class_ == CLASS_TABLE && entry < 16'(ENTRIES) ||
-                    ct && entry < 16'(CONNS)) &&
+                    ct && (place || entry < 16'(CONNS))) &&
                    (command == SET && (ct ? conn_ok : rule_ok) ||
                     command == DEL ||
                     read && chain_wlen >= 32'(READ_LEN + 1));
 
   always_comb begin
     cmd        = '0;
+    cmd.valid  = state_q == C_DO && ok;
     cmd.ct     = ct;
-    cmd.set    = state_q == C_DO && ok && command == SET;
-    cmd.del    = state_q == C_DO && ok && command == DEL;
+    cmd.op     = command == SET ? OP_SET : command == DEL ? OP_DEL : OP_READ;
     cmd.entry  = entry;
     cmd.key    = cmd_q[8*8+:KEY_W];
     cmd.mask   = cmd_q[8*40+:KEY_W];
@@ -118,14 +124,14 @@ module dpu0_ctrl
   assign op_write = state_q == C_WRITE;
   assign op_off   = '0;
   assign op_len   = state_q == C_READ ? (chain_rlen < 32'(SET_LEN) ? chain_rlen : 32'(SET_LEN))
-                                      : (result_q ? 32'(READ_LEN + 1) : 32'd1);
+                                      : 32'(len_q) + 32'd1;
   assign fin      = state_q == C_FIN;
   assign ws_valid = state_q == C_WRITE && issued_q && !sent_q;
 
   always_comb begin
     ws_data = '0;
-    if (result_q) ws_data[127:0] = counts_q;
-    ws_data[8*(result_q ? READ_LEN : 0)+:8] = ok_q ? VIRTIO_NET_OK : VIRTIO_NET_ERR;
+    if (len_q != '0) ws_data[127:0] = result_q;
+    ws_data[8*len_q+:8] = ok_q ? VIRTIO_NET_OK : VIRTIO_NET_ERR;
   end
 
   always_ff @(posedge clk) begin
@@ -151,10 +157,11 @@ module dpu0_ctrl
         end
         C_READ: if (op_done) state_q <= op_err ? C_FIN : C_DO;
         C_DO: begin
-          ok_q     <= ok;
-          result_q <= ok && read;
-          counts_q <= {cmd_bytes, cmd_packets};
-          state_q  <= C_WRITE;
+          ok_q     <= ok && cmd_result.ok;
+          len_q    <= !ok || !cmd_result.ok ? 5'd0 : read ? 5'(READ_LEN) :
+                      place ? 5'(PLACE_LEN) : 5'd0;
+          result_q <= read ? {cmd_result.bytes, cmd_result.packets} : 128'(cmd_result.entry);
+          if (!ok || cmd_result.done) state_q <= C_WRITE;
         end
         C_WRITE: if (op_done) state_q <= C_FIN;
         C_FIN: if (op_ready) state_q <= C_IDLE;

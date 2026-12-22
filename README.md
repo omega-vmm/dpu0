@@ -35,7 +35,9 @@ that match are forwarded, replicated, dropped and counted in hardware.
 | --- | --- |
 | [`rtl/dpu0_esw.sv`](rtl/dpu0_esw.sv) | The eSwitch: packet buffer, classifier and queues |
 | [`rtl/dpu0_table.sv`](rtl/dpu0_table.sv) | The flow table, ternary |
-| [`rtl/dpu0_ct.sv`](rtl/dpu0_ct.sv) | The connection table |
+| [`rtl/dpu0_classify.sv`](rtl/dpu0_classify.sv) | The classifier, a pipeline of a frame a cycle |
+| [`rtl/dpu0_ct.sv`](rtl/dpu0_ct.sv) | The connection table, 4,096 connections in RAM |
+| [`rtl/dpu0_counters.sv`](rtl/dpu0_counters.sv) | The rules' and connections' counters |
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
 | [`driver/flower.c`](driver/flower.c) | tc flower and conntrack offload |
 | [`tests/`](tests) | The RTL's tests, in Rust |

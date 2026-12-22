@@ -11,10 +11,10 @@ module dpu0_esw_check
     input logic                         clk,
     input logic                         rst_n,
     input logic [SLOTS-1:0]             free,
-    input logic [N-1:0]                 holds,
-    input desc_t                        frame_desc[N],
-    input logic                         classifies,
-    input logic [SLOT_W-1:0]            class_slot,
+    input logic [N-1:0][INGRESS_SLOTS-1:0]             in_holds,
+    input logic [N-1:0][INGRESS_SLOTS-1:0][SLOT_W-1:0] in_slots,
+    input logic [CLASS_STAGES-1:0]      class_holds,
+    input logic [CLASS_STAGES-1:0][SLOT_W-1:0] class_slots,
     // The slots in each queue, and the frames it holds.
     input logic [SLOTS-1:0]             queued[NQUEUES],
     input logic [$clog2(QDEPTH+1)-1:0]  count[NQUEUES],
@@ -33,9 +33,15 @@ module dpu0_esw_check
       for (int e = 0; e < N; e++) begin
         users[s] += int'(reads[e] && rd_addr[e][BUF_W-1:BEAT_W] == SLOT_W'(s));
       end
-      owners[s] = int'(free[s]) + int'(classifies && class_slot == SLOT_W'(s)) +
-                  int'(users[s] != 0);
-      for (int i = 0; i < N; i++) owners[s] += int'(holds[i] && frame_desc[i].slot == SLOT_W'(s));
+      owners[s] = int'(free[s]) + int'(users[s] != 0);
+      for (int c = 0; c < CLASS_STAGES; c++) begin
+        owners[s] += int'(class_holds[c] && class_slots[c] == SLOT_W'(s));
+      end
+      for (int i = 0; i < N; i++) begin
+        for (int h = 0; h < INGRESS_SLOTS; h++) begin
+          owners[s] += int'(in_holds[i][h] && in_slots[i][h] == SLOT_W'(s));
+        end
+      end
     end
   end
 

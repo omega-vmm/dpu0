@@ -180,15 +180,15 @@ impl Conn {
         }
     }
 
-    /// The `SET` command that puts it in entry `index`.
-    fn set(&self, index: u16, flags: u8) -> Vec<u8> {
+    /// The `SET` command that puts it in the table.
+    fn set(&self, flags: u8) -> Vec<u8> {
         let mut key = [0; KEY_LEN];
         key[KEY_IP_PROTO] = self.proto;
         key[KEY_IP_SRC..KEY_IP_SRC + 4].copy_from_slice(&self.src.0);
         key[KEY_IP_DST..KEY_IP_DST + 4].copy_from_slice(&self.dst.0);
         key[KEY_SRC_PORT..KEY_SRC_PORT + 2].copy_from_slice(&self.src.1.to_be_bytes());
         key[KEY_DST_PORT..KEY_DST_PORT + 2].copy_from_slice(&self.dst.1.to_be_bytes());
-        let mut cmd = head(CLASS_CT, SET, index);
+        let mut cmd = head(CLASS_CT, SET, 0);
         cmd.extend([flags, 0]);
         cmd.extend(self.zone.to_le_bytes());
         cmd.extend(key);
@@ -236,8 +236,17 @@ impl Esw {
         assert_eq!(self.command(&head(CLASS_TABLE, DEL, index), 1), [OK]);
     }
 
-    fn connect(&mut self, index: u16, conn: &Conn, flags: u8) {
-        assert_eq!(self.command(&conn.set(index, flags), 1), [OK]);
+    /// Puts `conn` in the connection table, and returns its entry.
+    fn connect(&mut self, conn: &Conn, flags: u8) -> u16 {
+        self.try_connect(conn, flags).expect("a place for it")
+    }
+
+    fn try_connect(&mut self, conn: &Conn, flags: u8) -> Option<u16> {
+        match self.command(&conn.set(flags), 3)[..] {
+            [lo, hi, OK] => Some(u16::from_le_bytes([lo, hi])),
+            [ERR] => None,
+            ref r => panic!("{r:x?}"),
+        }
     }
 
     /// Entry `index`'s frames and bytes.
@@ -291,7 +300,7 @@ fn udp(dst: [u8; 4], port: u16) -> Vec<u8> {
 fn the_tables_have_their_sizes() {
     let mut esw = Esw::new();
     assert_eq!(esw.reg(ENTRIES), 16);
-    assert_eq!(esw.reg(CONNS), 32);
+    assert_eq!(esw.reg(CONNS), 4096);
 }
 
 #[test]
@@ -628,16 +637,16 @@ impl Esw {
 fn an_established_connection_is_forwarded_both_ways() {
     let mut esw = Esw::new();
     esw.conntrack();
-    esw.connect(0, &FLOW, 0);
-    esw.connect(1, &FLOW.reverse(), CONN_REPLY);
+    let there = esw.connect(&FLOW, 0);
+    let reply = esw.connect(&FLOW.reverse(), CONN_REPLY);
     let out = FLOW.frame(0);
     assert_eq!(esw.host[0].send(&out), std::slice::from_ref(&out));
     let back = FLOW.reverse().frame(0);
     esw.ecpf.arrive(&back);
     assert_eq!(esw.host[0].recv(), Some(back.clone()));
     assert_eq!(esw.packet_in(), None);
-    assert_eq!(esw.counters_of(CLASS_CT, 0), (1, out.len() as u64));
-    assert_eq!(esw.counters_of(CLASS_CT, 1), (1, back.len() as u64));
+    assert_eq!(esw.counters_of(CLASS_CT, there), (1, out.len() as u64));
+    assert_eq!(esw.counters_of(CLASS_CT, reply), (1, back.len() as u64));
     assert_eq!(esw.counters(0).0, 1, "the ct rule's");
     assert_eq!(esw.counters(2).0, 1, "chain 1's");
 }
@@ -647,11 +656,11 @@ fn a_frame_without_its_connection_takes_the_slow_path() {
     let mut esw = Esw::new();
     esw.conntrack();
     let other_zone = Conn { zone: 6, ..FLOW };
-    esw.connect(0, &other_zone, 0);
+    esw.connect(&other_zone, 0);
     let mut deleted = FLOW;
     deleted.dst.1 = 54;
-    esw.connect(1, &deleted, 0);
-    assert_eq!(esw.command(&head(CLASS_CT, DEL, 1), 1), [OK]);
+    let at = esw.connect(&deleted, 0);
+    assert_eq!(esw.command(&head(CLASS_CT, DEL, at), 1), [OK]);
     for (conn, why) in [(FLOW, "in another zone"), (deleted, "deleted")] {
         let f = conn.frame(0);
         assert!(esw.host[0].send(&f).is_empty());
@@ -668,7 +677,7 @@ fn tcp_segments_conntrack_must_see_take_the_slow_path() {
     let mut esw = Esw::new();
     esw.conntrack();
     let tcp = Conn { proto: TCP, ..FLOW };
-    esw.connect(0, &tcp, 0);
+    esw.connect(&tcp, 0);
     let ack = tcp.frame(ACK);
     assert_eq!(esw.host[0].send(&ack), std::slice::from_ref(&ack));
     for flags in [SYN, ACK | FIN, RST] {
@@ -684,7 +693,7 @@ fn a_ct_rule_after_a_connection_takes_the_slow_path() {
     let ipv4 = Rule::default().flag(KEY_IPV4).ingress(1);
     esw.install(0, &ipv4.in_chain(0).ct(FLOW.zone, 1));
     esw.install(1, &ipv4.in_chain(1).ct(FLOW.zone, 2));
-    esw.connect(0, &FLOW, 0);
+    esw.connect(&FLOW, 0);
     let f = FLOW.frame(0);
     assert!(esw.host[0].send(&f).is_empty());
     assert_eq!(esw.packet_in(), Some((1, f)));
@@ -693,12 +702,95 @@ fn a_ct_rule_after_a_connection_takes_the_slow_path() {
 #[test]
 fn connection_commands_the_table_cannot_carry_out_are_refused() {
     let mut esw = Esw::new();
-    let set = FLOW.set(0, 0);
+    let set = FLOW.set(0);
     for (cmd, why) in [
-        (FLOW.set(32, 0), "an entry past the table"),
-        (FLOW.set(0, 2), "a flag unknown"),
+        (head(CLASS_CT, DEL, 4096), "an entry past the table"),
+        (FLOW.set(2), "a flag unknown"),
         (set[..set.len() - 1].to_vec(), "a connection cut short"),
     ] {
-        assert_eq!(esw.command(&cmd, 1), [ERR], "{why}");
+        assert_eq!(esw.command(&cmd, 3), [ERR], "{why}");
     }
+    assert_eq!(esw.command(&set, 2), [ERR], "no room for its entry");
+}
+
+/// Connection `i` of many, each a tuple of its own.
+const fn conn(i: u16) -> Conn {
+    let mut c = FLOW;
+    c.src = ([10, 1, (i >> 8) as u8, i as u8], 1024 + i.wrapping_mul(7));
+    c
+}
+
+#[test]
+fn thousands_of_connections_are_each_found_and_counted() {
+    let mut esw = Esw::new();
+    esw.conntrack();
+    let mut placed = std::collections::HashMap::new();
+    for i in 0..2048 {
+        // Every other one its reply's, which chain 1 has no rule for here.
+        if let Some(at) = esw.try_connect(&conn(i), (i % 2) as u8 * CONN_REPLY) {
+            let had = placed.insert(at, i);
+            assert_eq!(had, None, "entry {at}, given to {i} too");
+        }
+    }
+    // At half full, of sets of four, about one in twenty has no place.
+    assert!(placed.len() > 1900, "{} of 2048 have a place", placed.len());
+    for (&at, &i) in placed.iter().take(200) {
+        let f = conn(i).frame(0);
+        let sent = esw.host[0].send(&f);
+        if i % 2 == 0 {
+            assert_eq!(sent, std::slice::from_ref(&f), "{i}");
+        } else {
+            assert!(sent.is_empty(), "{i}");
+            assert_eq!(esw.packet_in().as_ref(), Some(&(1, f.clone())), "{i}");
+            esw.ecpf.post(1);
+        }
+        assert_eq!(esw.counters_of(CLASS_CT, at), (1, f.len() as u64), "{i}");
+    }
+}
+
+#[test]
+fn a_connection_set_again_keeps_its_entry() {
+    let mut esw = Esw::new();
+    esw.conntrack();
+    let at = esw.connect(&FLOW, 0);
+    let f = FLOW.frame(0);
+    esw.host[0].send(&f);
+    assert_eq!(esw.counters_of(CLASS_CT, at).0, 1);
+    assert_eq!(esw.connect(&FLOW, 0), at);
+    assert_eq!(esw.counters_of(CLASS_CT, at), (0, 0), "cleared");
+}
+
+#[test]
+fn a_full_set_refuses_a_connection_until_one_of_its_goes() {
+    let mut esw = Esw::new();
+    let mut n = 0;
+    let refused = loop {
+        if esw.try_connect(&conn(n), 0).is_none() {
+            break conn(n);
+        }
+        n += 1;
+    };
+    // Its set is that of the entry it has once each other is gone.
+    let mut last = None;
+    for at in 0..4096 {
+        assert_eq!(esw.command(&head(CLASS_CT, DEL, at), 1), [OK]);
+        if let Some(place) = esw.try_connect(&refused, 0) {
+            last = Some((at, place));
+            break;
+        }
+    }
+    let (at, place) = last.expect("a place once its set has room");
+    assert_eq!(at, place, "that of the one that went");
+}
+
+#[test]
+fn a_reset_of_the_eswitch_manager_empties_the_connection_table() {
+    let mut esw = Esw::new();
+    esw.conntrack();
+    esw.connect(&FLOW, 0);
+    esw.reset_ecpf();
+    esw.conntrack();
+    let f = FLOW.frame(0);
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.packet_in(), Some((1, f)));
 }
