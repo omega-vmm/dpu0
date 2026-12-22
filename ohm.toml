@@ -11,7 +11,6 @@ virtio_pci = "0.1"
 
 [chip]
 ethernet = true
-e2e = ["ohm-guest", "dpu", "host"]
 params = { QSIZE = 128 }
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
@@ -30,11 +29,6 @@ sriov = { total-vfs = 2, vf-device-id = 0x1041 }
 # through which its driver represents each vport, and a controlq, of the
 # flow table's commands. Its queues are on the virtio PCI transport; it is
 # no virtio device.
-[chip.link.ecpf]
-e2e = ["ohm-guest", "dpu", "ecpf"]
-# The DPU's OS: Ubuntu, as NVIDIA's is.
-os = "ubuntu"
-
 [chip.link.ecpf.pcie]
 vendor-id = 0x1234
 device-id = 0x0d01
