@@ -44,3 +44,9 @@ bar0 = 0x2000
 # Configuration changes, then a vector for each queue of the pair; the
 # controlq is polled.
 msix = { vectors = 3, table-offset = 0x1000 }
+
+# The host's side, once the DPU's OS has its eSwitch and Open vSwitch up; then
+# the DPU's side checks what was offloaded.
+[check.e2e]
+run = "ohm-guest dpu host"
+links = { ecpf = "ohm-guest dpu ecpf" }
