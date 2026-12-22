@@ -57,9 +57,9 @@ module dpu0_classify
 );
 
   localparam int S_IN = 0, S_KEY = 1, S_RULE = 3, S_CONN = 7, S_AGAIN = 9, S_DEST = 10;
-  // A command's counters are read, and then their sums known, each half in
-  // a cycle.
-  localparam int S_COUNTS = S_AGAIN + 2, S_DONE = S_COUNTS + 2;
+  // A command's counters are read, then those that are its taken, and then
+  // their sums known, each half in a cycle.
+  localparam int S_COUNTS = S_AGAIN + 6, S_DONE = S_COUNTS + 3;
 
   if (S_DEST + 1 != STAGES) begin : g_check
     $error("dpu0_pkg's CLASS_STAGES is %0d, not %0d", STAGES, S_DEST + 1);
@@ -295,13 +295,21 @@ module dpu0_classify
     logic [32:0] low;
   } sum_t;
 
-  sum_t sum_packets_q, sum_bytes_q;
+  // The two to add.
+  typedef struct packed {
+    logic [63:0] a;
+    logic [63:0] b;
+  } pair_t;
 
-  function automatic sum_t halves(logic [63:0] counts[3]);
-    logic [63:0] a, b;
-    a = c_q.ct ? counts[2] : counts[0];
-    b = c_q.ct ? 64'd0 : counts[1];
-    return '{a: a[63:32], b: b[63:32], low: 33'(a[31:0]) + 33'(b[31:0])};
+  pair_t two_packets_q, two_bytes_q;
+  sum_t  sum_packets_q, sum_bytes_q;
+
+  function automatic pair_t taken(logic [63:0] counts[3]);
+    return '{a: c_q.ct ? counts[2] : counts[0], b: c_q.ct ? 64'd0 : counts[1]};
+  endfunction
+
+  function automatic sum_t halves(pair_t p);
+    return '{a: p.a[63:32], b: p.b[63:32], low: 33'(p.a[31:0]) + 33'(p.b[31:0])};
   endfunction
 
   function automatic logic [63:0] joined(sum_t s);
@@ -327,8 +335,10 @@ module dpu0_classify
       cmd_result.ok    <= !c_q.ct || !c_clear || went.room;
       cmd_result.entry <= 16'(went.place);
     end
-    sum_packets_q      <= halves(packets);
-    sum_bytes_q        <= halves(totals);
+    two_packets_q      <= taken(packets);
+    two_bytes_q        <= taken(totals);
+    sum_packets_q      <= halves(two_packets_q);
+    sum_bytes_q        <= halves(two_bytes_q);
     cmd_result.packets <= joined(sum_packets_q);
     cmd_result.bytes   <= joined(sum_bytes_q);
 

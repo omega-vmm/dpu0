@@ -67,7 +67,7 @@ package dpu0_pkg;
 
   // The most slots an ingress has at once (dpu0_ingress), and the
   // classifier's stages (dpu0_classify), a frame to each.
-  localparam int INGRESS_SLOTS = 3;
+  localparam int INGRESS_SLOTS = 4;
   localparam int CLASS_STAGES = 11;
 
   // A frame in the packet buffer: its slot and bytes, and the vport it came

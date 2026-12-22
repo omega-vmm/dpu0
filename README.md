@@ -39,9 +39,11 @@ that match are forwarded, replicated, dropped and counted in hardware.
 | [`rtl/dpu0_classify.sv`](rtl/dpu0_classify.sv) | The classifier, a pipeline of a frame a cycle |
 | [`rtl/dpu0_ct.sv`](rtl/dpu0_ct.sv) | The connection table, a hash table in RAM |
 | [`rtl/dpu0_counters.sv`](rtl/dpu0_counters.sv) | The rules' and connections' counters |
+| [`rtl/dpu0_tally.sv`](rtl/dpu0_tally.sv) | Half of each counter, in RAM |
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
 | [`driver/flower.c`](driver/flower.c) | tc flower and conntrack offload |
 | [`tests/`](tests) | The RTL's tests, in Rust |
+| [`asic/timing.py`](asic/timing.py) | An estimate of the chip's timing in a 7 nm library, before layout, by OpenSTA, which is to be on the `PATH` |
 | [`guest/dpu0-e2e`](guest/dpu0-e2e) | The lab's check, of Open vSwitch's offload from both sides |
 
 Each file's design notes are in its header comment.
@@ -57,7 +59,7 @@ Each file's design notes are in its header comment.
 | Rules | 16 | 64 |
 | Connections, each direction an entry | 1,024 | 32,768 |
 | Frames a queue holds | 8 | 32 |
-| Packet buffer, 2 KiB slots | 64 | 256 |
+| Packet buffer, 2 KiB slots | 128 | 256 |
 | Its bandwidth each way, a cycle | 64 bytes | 256 bytes |
 | Descriptors a virtqueue has | 128 | 256 |
 | Chains of one under way at once | 4 | 128 |
@@ -69,6 +71,24 @@ At 400g, 1,514-byte frames go through the switch both ways at once, one every
 target and not a timing result. That is measured at the chip's AXI port. The
 PCIe bridge's link side is 64 bits wide, about 64 Gb/s at that clock, and does
 not scale yet.
+
+`asic/timing.py` estimates the timing before layout: Yosys maps each block to
+ASAP7, a predictive 7 nm library that no foundry makes, and OpenSTA finds its
+longest path. 1 GHz leaves 900 ps of a cycle, with 100 ps kept back. At 400g,
+in the typical corner:
+
+| | Longest path, ps |
+| --- | --- |
+| Classifier and counters | 707 |
+| Flow table | 772 |
+| eSwitch's buffers and queues | 831 |
+| virtio-net, the host's | 1,378 |
+| Virtqueue engine, the host's | 1,745 |
+
+So the eSwitch is within 1 GHz, by less than the 10% or so that chance moves
+these, and the virtqueue engine makes about half of it. In the slow corner the
+eSwitch takes 1,301 ps, the flow table 1,162 and the classifier 1,101. Wires'
+true lengths and paths between blocks are not in these.
 
 ## License
 
