@@ -19,21 +19,32 @@ pub(crate) struct Esw {
     pub(crate) ecpf: Net<Port<Top>>,
 }
 
+/// The driver of each of the host's functions, on `host`'s link, with a
+/// share of its RAM.
+pub(crate) fn host_drivers(host: &Port<Top>) -> Vec<Net<Port<Top>>> {
+    (0..HOST_FNS)
+        .map(|f| {
+            let ram = HOST + f as u64 * HOST_SIZE / HOST_FNS as u64;
+            let mut net = Net::new_in(host.function(f as u8), ram);
+            net.post(POSTED);
+            net
+        })
+        .collect()
+}
+
+pub(crate) fn ecpf_driver(ecpf: Port<Top>) -> Net<Port<Top>> {
+    let mut net = Net::new(ecpf);
+    net.post(POSTED);
+    net
+}
+
 impl Esw {
     pub(crate) fn new() -> Self {
         let [host, ecpf]: [Port<Top>; 2] = vfs().try_into().unwrap();
-        // Each of the host's drivers has a share of its RAM.
-        let host = (0..HOST_FNS)
-            .map(|f| {
-                let ram = HOST + f as u64 * HOST_SIZE / HOST_FNS as u64;
-                let mut net = Net::new_in(host.function(f as u8), ram);
-                net.post(POSTED);
-                net
-            })
-            .collect();
-        let mut ecpf = Net::new(ecpf);
-        ecpf.post(POSTED);
-        Self { host, ecpf }
+        Self {
+            host: host_drivers(&host),
+            ecpf: ecpf_driver(ecpf),
+        }
     }
 
     /// The eSwitch manager's register at `at`.

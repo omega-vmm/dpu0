@@ -19,8 +19,9 @@
 // queue, and a copy for a full one is dropped. The copies of a frame share
 // its slot, which counts the queues and egresses it is still for; each
 // destination's dpu0_egress takes its frames out, the host's functions in
-// turn, each as it has room. A link reset in the middle of a frame leaves
-// its start to run into the next frame to the same place.
+// turn, each as it has room. A reset of the DPU's link loses every frame
+// here: the host's functions drop one it cuts off (dpu0), but on the uplink
+// its start runs into the next.
 module dpu0_esw
   import dpu0_pkg::*;
 #(

@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: omega-vmm/ohm/.github/actions/setup@212f46a3f0b8dd1ab9f015d0f8b553bc7c4d626e
+      - uses: omega-vmm/ohm/.github/actions/setup@015517b38831595b42bc1de6df011d9a2f8f83df
       - run: ohm check
       - run: ohm synth
 
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: omega-vmm/ohm/.github/actions/setup@212f46a3f0b8dd1ab9f015d0f8b553bc7c4d626e
+      - uses: omega-vmm/ohm/.github/actions/setup@015517b38831595b42bc1de6df011d9a2f8f83df
       - run: ohm ci
       - uses: actions/upload-artifact@v4
         if: failure()
