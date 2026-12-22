@@ -1,10 +1,10 @@
 // ENTRIES counters of frames and their bytes, in RAMs. Each cycle may take
 // one operation, en, on entry `index`: count adds a frame of `bytes` bytes,
 // clear zeroes it first, and neither reads it. The entry's counters once it
-// is done are on packets and total four cycles after.
+// is done are on packets and total six cycles after.
 //
-// Each is in halves (dpu0_tally), the high one an operation behind the low
-// one, whose carry it adds: a cycle adds 32 bits, not 64.
+// Each is in PARTS (dpu0_tally), each an operation behind the one below it,
+// whose carry it adds: a cycle adds 16 bits, not 64.
 module dpu0_counters #(
     parameter int ENTRIES,
     localparam int W = $clog2(ENTRIES)
@@ -21,58 +21,60 @@ module dpu0_counters #(
     output logic [63:0]  total
 );
 
-  logic         en_q, clear_q;
-  logic [W-1:0] index_q;
-  // What an operation adds to each count, one and two cycles after it.
-  logic [15:0]  more1_q[2], more_q[2];
-  logic [63:0]  counts[2];
+  localparam int PARTS = 4;
+
+  // The operation as each part has it, and what it adds to each count, one
+  // and two cycles after it.
+  logic [PARTS-1:0]        ens, clears;
+  logic [PARTS-1:0][W-1:0] indexes;
+  logic [15:0]             more1_q[2], more_q[2];
+  logic [63:0]             counts[2];
 
   for (genvar c = 0; c < 2; c++) begin : g_count
-    logic [31:0] low, low_q, high;
-    logic        carry;
+    logic [PARTS:0] carry;
 
-    dpu0_tally #(
-        .ENTRIES(ENTRIES)
-    ) u_low (
-        .clk,
-        .rst_n,
-        .en,
-        .clear,
-        .index,
-        .more (more_q[c]),
-        .sum  (low),
-        .carry
-    );
+    for (genvar p = 0; p < PARTS; p++) begin : g_part
+      // The part's sums, from its own to that of PARTS - 1 - p before it.
+      logic [PARTS-1-p:0][15:0] sums;
 
-    dpu0_tally #(
-        .ENTRIES(ENTRIES)
-    ) u_high (
-        .clk,
-        .rst_n,
-        .en   (en_q),
-        .clear(clear_q),
-        .index(index_q),
-        .more (16'(carry)),
-        .sum  (high),
-        /* verilator lint_off PINCONNECTEMPTY */
-        .carry()
-        /* verilator lint_on PINCONNECTEMPTY */
-    );
+      dpu0_tally #(
+          .ENTRIES(ENTRIES)
+      ) u_tally (
+          .clk,
+          .rst_n,
+          .en   (ens[p]),
+          .clear(clears[p]),
+          .index(indexes[p]),
+          .more (p == 0 ? more_q[c] : 16'(carry[p])),
+          .sum  (sums[0]),
+          .carry(carry[p+1])
+      );
 
-    always_ff @(posedge clk) low_q <= low;
-    assign counts[c] = {high, low_q};
+      if (p < PARTS - 1) begin : g_later
+        always_ff @(posedge clk) sums[PARTS-1-p:1] <= sums[PARTS-2-p:0];
+      end
+
+      assign counts[c][16*p+:16] = sums[PARTS-1-p];
+    end
+
+    assign carry[0] = 1'b0;
+
+    logic unused;
+    assign unused = ^{carry[PARTS], carry[0]};
   end
 
   assign packets = counts[0];
   assign total   = counts[1];
 
+  assign {ens[0], clears[0], indexes[0]} = {en, clear, index};
+
   always_ff @(posedge clk) begin
-    en_q      <= en && rst_n;
-    clear_q   <= clear;
-    index_q   <= index;
-    more1_q[0] <= 16'(count);
-    more1_q[1] <= count ? bytes : '0;
-    more_q     <= more1_q;
+    ens[PARTS-1:1]     <= rst_n ? ens[PARTS-2:0] : '0;
+    clears[PARTS-1:1]  <= clears[PARTS-2:0];
+    indexes[PARTS-1:1] <= indexes[PARTS-2:0];
+    more1_q[0]         <= 16'(count);
+    more1_q[1]         <= count ? bytes : '0;
+    more_q             <= more1_q;
   end
 
 endmodule
