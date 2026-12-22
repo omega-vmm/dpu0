@@ -49,9 +49,14 @@ package dpu0_pkg;
   localparam int LEN_W      = $clog2(BEAT * SLOT_BEATS) + 1;
 
   // The frames each vport's queue and the CPU port's hold, beyond which a
-  // frame for it is dropped. The queues and those of the ingresses and the
-  // egresses take fewer than SLOTS: a frame always has a slot.
+  // frame for it is dropped. The queues, the ingresses, the egresses and
+  // the classifier's stages take fewer than SLOTS: a frame always has a slot.
   localparam int QDEPTH = 8;
+
+  // The most slots an ingress has at once (dpu0_ingress), and the
+  // classifier's stages (dpu0_classify), a frame to each.
+  localparam int INGRESS_SLOTS = 3;
+  localparam int CLASS_STAGES = 11;
 
   // A frame in the packet buffer: its slot and bytes, and the vport it came
   // in on or, a packet-out, is to go out of.
@@ -74,18 +79,30 @@ package dpu0_pkg;
     logic [7:0]  vports;
   } action_t;
 
-  // The connections the connection table (dpu0_ct) holds.
-  localparam int CONNS  = 32;
-  localparam int CONN_W = $clog2(CONNS);
+  // The connection table (dpu0_ct): the connections it holds, CT_WAYS to a
+  // set, and what is looked up in it, a zone and one direction's IPv4
+  // protocol, and addresses and ports as they are in a key.
+  localparam int CONNS   = 4096;
+  localparam int CT_WAYS = 4;
+  localparam int CONN_W  = $clog2(CONNS);
 
-  // A command of the eSwitch manager's controlq (dpu0_ctrl), for a cycle, to
-  // entry `entry` of the flow table or, with ct, the connection table: set
-  // puts a rule, key, mask and action, or a connection, key, zone and
-  // reply, in it, its counters cleared; del takes it out.
   typedef struct packed {
+    logic [15:0] zone;
+    logic [7:0]  proto;
+    logic [95:0] tuple;
+  } conn_t;
+
+  // A command of the eSwitch manager's controlq (dpu0_ctrl), held until its
+  // result, to entry `entry` of the flow table or, with ct, the connection
+  // table. OP_SET puts a rule, key, mask and action, in its entry, or a
+  // connection, key, zone and reply, where it has a place, and clears its
+  // counters; OP_DEL takes the entry's out; and OP_READ reads its counters.
+  typedef enum logic [1:0] {OP_SET, OP_DEL, OP_READ} op_t;
+
+  typedef struct packed {
+    logic             valid;
     logic             ct;
-    logic             set;
-    logic             del;
+    op_t              op;
     logic [15:0]      entry;
     logic [KEY_W-1:0] key;
     logic [KEY_W-1:0] mask;
@@ -93,5 +110,16 @@ package dpu0_pkg;
     logic [15:0]      zone;
     logic             reply;
   } cmd_t;
+
+  // Its result, for a cycle, done: whether it was carried out, as it is but
+  // for a connection with no place; the entry of a connection set; and the
+  // entry's counters.
+  typedef struct packed {
+    logic        done;
+    logic        ok;
+    logic [15:0] entry;
+    logic [63:0] packets;
+    logic [63:0] bytes;
+  } cmd_result_t;
 
 endpackage

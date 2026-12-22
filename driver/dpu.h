@@ -139,6 +139,8 @@ struct dpu_ctrl_buf {
 	struct dpu_cmd cmd;
 	union {
 		struct dpu_counters counters;
+		/* Where a connection was set. */
+		__le16 entry;
 		u8 out[sizeof(struct dpu_counters) + 1];
 	};
 };

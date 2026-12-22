@@ -215,6 +215,9 @@ fn a_frame_longer_than_a_slot_is_dropped() {
 /// would lose them all.
 const LONG_RESET: u64 = 100;
 
+/// Longer than the connection table takes to empty, a set a cycle.
+const TABLES_EMPTY: u64 = 1100;
+
 impl Esw {
     /// The packet buffer has slots for a full queue of each of two vports.
     fn assert_buffer_is_whole(&mut self, when: &str) {
@@ -242,7 +245,7 @@ fn the_dpu_starts_while_the_host_is_in_reset() {
     {
         let mut rc = esw.ecpf.d.dev.rc();
         rc.reset_link();
-        rc.run_for(LONG_RESET);
+        rc.run_for(TABLES_EMPTY);
         assert!(!rc.busy(), "nothing to do until the host is up");
     }
     esw.reset_ecpf();
@@ -350,4 +353,35 @@ fn a_functions_doorbells_hold_up_no_others_frames() {
         let sent = esw.host[victim].d.drain(TXQ).len();
         assert_eq!(sent, FRAMES, "of {victim}'s, while {busy} notifies");
     }
+}
+
+#[test]
+fn the_dpus_reset_at_any_cycle_of_the_hosts_frames_leaves_no_part_of_one() {
+    let frames: Vec<_> = (0..4).map(|i| pattern(300 + i, 700)).collect();
+    let (mut whole, mut lost) = (0, 0);
+    for at in (0..300).step_by(3) {
+        let mut esw = Esw::new();
+        queue_frames(&mut esw.host[0], &[], &frames);
+        {
+            let mut rc = esw.ecpf.d.dev.rc();
+            rc.run_for(at);
+            rc.hold_link();
+            rc.run_for(20);
+            rc.release_link();
+        }
+        esw.reset_ecpf();
+        esw.ecpf.d.dev.rc().run();
+        let came: Vec<_> = std::iter::from_fn(|| esw.packet_in()).collect();
+        for (vport, frame) in &came {
+            assert_eq!(*vport, 1);
+            assert!(frames.contains(frame), "reset at {at}: part of a frame");
+        }
+        whole += usize::from(came.len() == frames.len());
+        lost += usize::from(came.len() < frames.len());
+        esw.host[0].d.drain(TXQ);
+    }
+    assert!(
+        whole > 0 && lost > 0,
+        "{whole} before them, {lost} among them"
+    );
 }

@@ -81,7 +81,7 @@ module dpu0 #(
   // The eSwitch manager's commands to the eSwitch's tables.
   logic        table_rst;
   cmd_t        cmd;
-  logic [63:0] cmd_packets, cmd_bytes;
+  cmd_result_t cmd_result;
 
   dpu0_fns #(
       .ECPF     (1'b0),
@@ -109,8 +109,7 @@ module dpu0 #(
       .table_rst    (),
       .cmd          (),
       /* verilator lint_on PINCONNECTEMPTY */
-      .cmd_packets  ('0),
-      .cmd_bytes    ('0),
+      .cmd_result   ('0),
       .busy         (host_busy)
   );
 
@@ -139,8 +138,7 @@ module dpu0 #(
       /* verilator lint_on PINCONNECTEMPTY */
       .table_rst,
       .cmd,
-      .cmd_packets,
-      .cmd_bytes,
+      .cmd_result,
       .busy        (cpu_busy)
   );
 

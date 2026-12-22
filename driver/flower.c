@@ -516,34 +516,39 @@ static int dpu_conn_replace(struct dpu_ct_zone *z, struct flow_cls_offload *f)
 	struct dpu *dpu = z->dpu;
 	u8 key[KEY_LEN] = {};
 	struct dpu_cmd *c;
+	u16 index, old;
 	bool reply;
-	u16 index;
 	int err;
 
 	err = dpu_conn_key(dpu, rule, key) ?: dpu_conn_reply(rule, &reply);
 	if (err)
 		return err;
 	mutex_lock(&dpu->table_lock);
-	if (!dpu_conn_find(dpu, f->cookie, &index)) {
-		for (index = 0; index < dpu->nconns; index++)
-			if (!dpu->conns[index].used)
-				break;
-		err = index < dpu->nconns ? 0 : -ENOSPC;
+	/* The eSwitch chooses its entry: the one it has, if it is there. */
+	c = dpu_cmd(dpu, DPU_CLASS_CT, DPU_SET, 0);
+	c->action = reply ? DPU_CONN_REPLY : 0;
+	c->vports = cpu_to_le16(z->zone);
+	memcpy(c->key, key, KEY_LEN);
+	err = dpu_ctrl(dpu, DPU_CONN_LEN, sizeof(dpu->ctrl_buf->entry));
+	if (err)
+		goto unlock;
+	index = le16_to_cpu(dpu->ctrl_buf->entry);
+	if (index >= dpu->nconns) {
+		err = -EIO;
+		goto unlock;
 	}
-	if (!err) {
-		c = dpu_cmd(dpu, DPU_CLASS_CT, DPU_SET, index);
-		c->action = reply ? DPU_CONN_REPLY : 0;
-		c->vports = cpu_to_le16(z->zone);
-		memcpy(c->key, key, KEY_LEN);
-		err = dpu_ctrl(dpu, DPU_CONN_LEN, 0);
+	/* One flow is one connection: an entry it had elsewhere is stale. */
+	if (dpu_conn_find(dpu, f->cookie, &old) && old != index) {
+		dpu_clear(dpu, DPU_CLASS_CT, old);
+		dpu->conns[old].used = false;
 	}
-	if (!err)
-		dpu->conns[index] = (struct dpu_conn){
-			.used = true,
-			.cookie = f->cookie,
-			.zone = z,
-			.lastused = jiffies,
-		};
+	dpu->conns[index] = (struct dpu_conn){
+		.used = true,
+		.cookie = f->cookie,
+		.zone = z,
+		.lastused = jiffies,
+	};
+unlock:
 	mutex_unlock(&dpu->table_lock);
 	return err;
 }
