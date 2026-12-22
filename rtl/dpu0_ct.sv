@@ -41,8 +41,23 @@ module dpu0_ct
   } entry_t;
 
   // Bit b of a connection's set is the parity of its bits in HASH[b]: the
-  // remainder of the connection by x^10 + x^3 + 1, so that connections
-  // that differ in 10 bits in a row or fewer are in sets of their own.
+  // remainder of the connection by a primitive polynomial of degree SET_W,
+  // POLY and x^SET_W, so that connections that differ in SET_W bits in a row
+  // or fewer are in sets of their own.
+  function automatic int poly();
+    case (SET_W)
+      8:       return 'h1d;
+      9:       return 'h11;
+      10:      return 'h09;
+      11:      return 'h05;
+      12:      return 'h53;
+      13:      return 'h1b;
+      default: return 0;
+    endcase
+  endfunction
+
+  localparam int POLY = poly();
+
   typedef logic [SET_W-1:0][$bits(conn_t)-1:0] hash_t;
 
   function automatic hash_t hash_masks();
@@ -50,14 +65,14 @@ module dpu0_ct
     r = SET_W'(1);
     for (int i = 0; i < $bits(conn_t); i++) begin
       for (int b = 0; b < SET_W; b++) hash_masks[b][i] = r[b];
-      r = {r[SET_W-2:0], 1'b0} ^ (r[SET_W-1] ? SET_W'('h009) : '0);
+      r = {r[SET_W-2:0], 1'b0} ^ (r[SET_W-1] ? SET_W'(POLY) : '0);
     end
   endfunction
 
   localparam hash_t HASH = hash_masks();
 
-  if (SET_W != 10) begin : g_check
-    $error("the hash is of 10 bits, and a set's number of %0d", SET_W);
+  if (POLY == 0 || 1 << CONN_W != CONNS) begin : g_check
+    $error("CONNS is %0d, not a power of two from 1024 to 32768", CONNS);
   end
 
   // The connection in each stage: its set known, its set read, and its

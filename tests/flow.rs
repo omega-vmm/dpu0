@@ -5,6 +5,7 @@ mod common;
 
 use common::{Esw, VPORTS};
 use dpu0::ecpf::regs::*;
+use dpu0::params;
 use virtio_bindings::virtio_net::{VIRTIO_NET_ERR, VIRTIO_NET_OK};
 
 /// The eSwitch manager's controlq, after its queue pair.
@@ -299,8 +300,8 @@ fn udp(dst: [u8; 4], port: u16) -> Vec<u8> {
 #[test]
 fn the_tables_have_their_sizes() {
     let mut esw = Esw::new();
-    assert_eq!(esw.reg(ENTRIES), 16);
-    assert_eq!(esw.reg(CONNS), 4096);
+    assert_eq!(u64::from(esw.reg(ENTRIES)), params::ENTRIES);
+    assert_eq!(u64::from(esw.reg(CONNS)), params::CONNS);
 }
 
 #[test]
@@ -462,7 +463,7 @@ fn commands_the_table_cannot_carry_out_are_refused() {
     bad_action[4] = 3;
     let set = rule.set(0);
     for (cmd, why) in [
-        (rule.set(16), "an entry past the table"),
+        (rule.set(params::ENTRIES as u16), "an entry past the table"),
         (rule.forward(VPORTS).set(0), "a vport past the last"),
         (rule.forward_each(&[]).set(0), "a forward to no vport"),
         (bad_action, "an action unknown"),
@@ -555,7 +556,7 @@ fn the_copies_of_a_frame_give_up_its_slot() {
 #[test]
 fn a_full_queue_drops_only_its_copy() {
     // The host function's buffers, the frame it holds, and its queue.
-    const ROOM: usize = common::POSTED + 1 + 8;
+    const ROOM: usize = common::POSTED + 1 + common::QDEPTH;
     let mut esw = Esw::new();
     esw.install(0, &Rule::default().ingress(0).forward_each(&[1, 2]));
     let frames: Vec<_> = (0..ROOM as u8 + 3)
@@ -704,7 +705,10 @@ fn connection_commands_the_table_cannot_carry_out_are_refused() {
     let mut esw = Esw::new();
     let set = FLOW.set(0);
     for (cmd, why) in [
-        (head(CLASS_CT, DEL, 4096), "an entry past the table"),
+        (
+            head(CLASS_CT, DEL, params::CONNS as u16),
+            "an entry past the table",
+        ),
         (FLOW.set(2), "a flag unknown"),
         (set[..set.len() - 1].to_vec(), "a connection cut short"),
     ] {
@@ -721,11 +725,13 @@ const fn conn(i: u16) -> Conn {
 }
 
 #[test]
-fn thousands_of_connections_are_each_found_and_counted() {
+fn a_table_half_full_of_connections_has_each_found_and_counted() {
+    // As many of the table's as are quick to set.
+    let conns = (params::CONNS / 2).min(4096) as u16;
     let mut esw = Esw::new();
     esw.conntrack();
     let mut placed = std::collections::HashMap::new();
-    for i in 0..2048 {
+    for i in 0..conns {
         // Every other one its reply's, which chain 1 has no rule for here.
         if let Some(at) = esw.try_connect(&conn(i), (i % 2) as u8 * CONN_REPLY) {
             let had = placed.insert(at, i);
@@ -733,7 +739,12 @@ fn thousands_of_connections_are_each_found_and_counted() {
         }
     }
     // At half full, of sets of four, about one in twenty has no place.
-    assert!(placed.len() > 1900, "{} of 2048 have a place", placed.len());
+    let least = usize::from(conns) * 92 / 100;
+    assert!(
+        placed.len() > least,
+        "{} of {conns} have a place",
+        placed.len()
+    );
     for (&at, &i) in placed.iter().take(200) {
         let f = conn(i).frame(0);
         let sent = esw.host[0].send(&f);
@@ -762,25 +773,29 @@ fn a_connection_set_again_keeps_its_entry() {
 
 #[test]
 fn a_full_set_refuses_a_connection_until_one_of_its_goes() {
+    /// The connections of a set, whose entries are in a row.
+    const WAYS: usize = 4;
     let mut esw = Esw::new();
-    let mut n = 0;
-    let refused = loop {
-        if esw.try_connect(&conn(n), 0).is_none() {
-            break conn(n);
-        }
-        n += 1;
-    };
-    // Its set is that of the entry it has once each other is gone.
-    let mut last = None;
-    for at in 0..4096 {
-        assert_eq!(esw.command(&head(CLASS_CT, DEL, at), 1), [OK]);
-        if let Some(place) = esw.try_connect(&refused, 0) {
-            last = Some((at, place));
-            break;
-        }
-    }
-    let (at, place) = last.expect("a place once its set has room");
-    assert_eq!(at, place, "that of the one that went");
+    let mut sets = std::collections::HashMap::<_, Vec<_>>::new();
+    let refused = (0..)
+        .map(conn)
+        .find(|c| match esw.try_connect(c, 0) {
+            Some(at) => {
+                sets.entry(usize::from(at) / WAYS).or_default().push(at);
+                false
+            }
+            None => true,
+        })
+        .unwrap();
+    // Its set is one of those full: that of the one it has a place in once
+    // one of its goes.
+    let full = sets.values().filter(|s| s.len() == WAYS);
+    let place = full.into_iter().find_map(|set| {
+        assert_eq!(esw.command(&head(CLASS_CT, DEL, set[2]), 1), [OK]);
+        esw.try_connect(&refused, 0).map(|at| (at, set[2]))
+    });
+    let (at, went) = place.expect("a place once its set has room");
+    assert_eq!(at, went, "that of the one that went");
 }
 
 #[test]

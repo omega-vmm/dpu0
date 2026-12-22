@@ -78,22 +78,18 @@ module dpu0_esw
   localparam int Q_CPU   = VPORTS;
   localparam int QP_W    = $clog2(QDEPTH);
 
-  logic                 we, re;
-  logic [BUF_W-1:0]     waddr, raddr;
-  logic [511:0]         wdata, rdata;
+  localparam int BANK_W = BANKS > 1 ? $clog2(BANKS) : 1;
+  localparam int WORDS  = SLOTS * SLOT_BEATS / BANKS;
+  localparam int WORD_W = $clog2(WORDS);
 
-  sdpram #(
-      .WORDS(SLOTS * SLOT_BEATS),
-      .W    (512)
-  ) u_buf (
-      .clk,
-      .we,
-      .waddr,
-      .wdata,
-      .re,
-      .raddr,
-      .rdata
-  );
+  // Where in the packet buffer a slot's beat is: its bank, and its word there.
+  function automatic logic [BANK_W-1:0] bank(input logic [BUF_W-1:0] addr);
+    return BANK_W'((int'(addr[BUF_W-1:BEAT_W]) + int'(addr[BEAT_W-1:0])) % BANKS);
+  endfunction
+
+  function automatic logic [WORD_W-1:0] word(input logic [BUF_W-1:0] addr);
+    return WORD_W'(addr >> $clog2(BANKS));
+  endfunction
 
   // The ingresses.
   logic [N-1:0]              in_valid, in_last, in_ready, in_drop, abort;
@@ -164,42 +160,103 @@ module dpu0_esw
     );
   end
 
-  // The free slots, the lowest of them granted to an ingress at a time.
-  logic [SLOTS-1:0] free_q;
+  // The free slots, that at hand granted to an ingress at a time.
+  logic             slot_valid;
+  logic [SLOTS-1:0] give, free_slots;
 
-  always_comb begin
-    alloc_slot = '0;
-    for (int i = SLOTS - 1; i >= 0; i--) if (free_q[i]) alloc_slot = SLOT_W'(i);
-  end
+  dpu0_slots u_slots (
+      .clk,
+      .rst_n(ecpf_rst_n),
+      .valid(slot_valid),
+      .slot (alloc_slot),
+      .take (alloc_granted != '0),
+      .give,
+      .free (free_slots)
+  );
 
   rr_arb #(
       .N(N)
   ) u_alloc (
       .clk,
       .rst_n(ecpf_rst_n),
-      .req  (alloc & {N{free_q != '0}}),
+      .req  (alloc & {N{slot_valid}}),
       .grant(alloc_granted)
   );
 
-  rr_arb #(
-      .N(N)
-  ) u_wr (
-      .clk,
-      .rst_n(ecpf_rst_n),
-      .req  (wr),
-      .grant(wr_granted)
-  );
+  // The packet buffer: each bank's write port to an ingress in turn, and its
+  // read port to an egress, whose beat it has the cycle after.
+  logic [N-1:0]             rd, rd_granted;
+  logic [N-1:0][BUF_W-1:0]  rd_addr;
+  logic [BANKS-1:0][N-1:0]  bank_wr, bank_rd;
+  logic [BANKS-1:0][511:0]  bank_rdata;
+  logic [N-1:0][BANK_W-1:0] rd_bank_q;
+  logic [N-1:0][511:0]      rd_data;
 
-  always_comb begin
-    we    = wr_granted != '0;
-    waddr = '0;
-    wdata = '0;
-    for (int s = 0; s < N; s++) begin
-      if (wr_granted[s]) begin
-        waddr = wr_addr[s];
-        wdata = in_data[s];
+  for (genvar b = 0; b < BANKS; b++) begin : g_bank
+    logic [N-1:0]      wr_req, rd_req;
+    logic [WORD_W-1:0] waddr, raddr;
+    logic [511:0]      wdata;
+
+    for (genvar i = 0; i < N; i++) begin : g_req
+      assign wr_req[i] = wr[i] && bank(wr_addr[i]) == BANK_W'(b);
+      assign rd_req[i] = rd[i] && bank(rd_addr[i]) == BANK_W'(b);
+    end
+
+    rr_arb #(
+        .N(N)
+    ) u_wr (
+        .clk,
+        .rst_n(ecpf_rst_n),
+        .req  (wr_req),
+        .grant(bank_wr[b])
+    );
+
+    rr_arb #(
+        .N(N)
+    ) u_rd (
+        .clk,
+        .rst_n(ecpf_rst_n),
+        .req  (rd_req),
+        .grant(bank_rd[b])
+    );
+
+    always_comb begin
+      waddr = '0;
+      wdata = '0;
+      raddr = '0;
+      for (int i = 0; i < N; i++) begin
+        waddr |= {WORD_W{bank_wr[b][i]}} & word(wr_addr[i]);
+        wdata |= {512{bank_wr[b][i]}} & in_data[i];
+        raddr |= {WORD_W{bank_rd[b][i]}} & word(rd_addr[i]);
       end
     end
+
+    sdpram #(
+        .WORDS(WORDS),
+        .W    (512)
+    ) u_buf (
+        .clk,
+        .we   (bank_wr[b] != '0),
+        .waddr,
+        .wdata,
+        .re   (bank_rd[b] != '0),
+        .raddr,
+        .rdata(bank_rdata[b])
+    );
+  end
+
+  always_comb begin
+    wr_granted = '0;
+    rd_granted = '0;
+    for (int b = 0; b < BANKS; b++) begin
+      wr_granted |= bank_wr[b];
+      rd_granted |= bank_rd[b];
+    end
+  end
+
+  for (genvar e = 0; e < N; e++) begin : g_rd_data
+    always_ff @(posedge clk) if (rd_granted[e]) rd_bank_q[e] <= bank(rd_addr[e]);
+    assign rd_data[e] = bank_rdata[rd_bank_q[e]];
   end
 
   // The classifier, a frame from each ingress in turn.
@@ -294,8 +351,7 @@ module dpu0_esw
     assign host_desc[f] = q_desc[1+f];
   end
 
-  logic [N-1:0]             rd, rd_granted, free, e_busy;
-  logic [N-1:0][BUF_W-1:0]  rd_addr;
+  logic [N-1:0]             free, e_busy;
   logic [N-1:0][SLOT_W-1:0] free_slot;
   logic [2:0]               uplink_vport, host_vport;
   logic [1:0]               host_q;
@@ -314,7 +370,7 @@ module dpu0_esw
       .rd        (rd[UPLINK]),
       .rd_granted(rd_granted[UPLINK]),
       .rd_addr   (rd_addr[UPLINK]),
-      .rd_data   (rdata),
+      .rd_data   (rd_data[UPLINK]),
       .free      (free[UPLINK]),
       .free_slot (free_slot[UPLINK]),
       .out_valid (eth_tx_valid),
@@ -338,7 +394,7 @@ module dpu0_esw
       .rd        (rd[HOST]),
       .rd_granted(rd_granted[HOST]),
       .rd_addr   (rd_addr[HOST]),
-      .rd_data   (rdata),
+      .rd_data   (rd_data[HOST]),
       .free      (free[HOST]),
       .free_slot (free_slot[HOST]),
       .out_valid (host_rx_valid),
@@ -362,7 +418,7 @@ module dpu0_esw
       .rd        (rd[CPU]),
       .rd_granted(rd_granted[CPU]),
       .rd_addr   (rd_addr[CPU]),
-      .rd_data   (rdata),
+      .rd_data   (rd_data[CPU]),
       .free      (free[CPU]),
       .free_slot (free_slot[CPU]),
       .out_valid (cpu_rx_valid),
@@ -377,42 +433,34 @@ module dpu0_esw
   assign host_rx_fn = pcie_pkg::fn_t'(host_q);
   assign cpu_rx_tag = 32'(cpu_vport);
 
-  rr_arb #(
-      .N(N)
-  ) u_rd (
-      .clk,
-      .rst_n(ecpf_rst_n),
-      .req  (rd),
-      .grant(rd_granted)
-  );
+  logic [$clog2(NQUEUES+1)-1:0] freed[SLOTS];
+
+  // Slots are given back once their last egress has read them, or by the
+  // classifier for a frame to nowhere.
+  always_comb begin
+    give = '0;
+    if (class_free) give[d.slot] = 1'b1;
+    for (int i = 0; i < SLOTS; i++) if (freed[i] != '0 && refs_q[i] == freed[i]) give[i] = 1'b1;
+  end
 
   always_comb begin
-    re    = rd_granted != '0;
-    raddr = '0;
-    for (int e = 0; e < N; e++) if (rd_granted[e]) raddr = rd_addr[e];
+    for (int i = 0; i < SLOTS; i++) begin
+      freed[i] = '0;
+      for (int e = 0; e < N; e++) if (free[e] && free_slot[e] == SLOT_W'(i)) freed[i] += 1'b1;
+    end
   end
 
   always_ff @(posedge clk) begin
-    if (!ecpf_rst_n) begin
-      free_q <= '1;
-    end else begin
-      for (int s = 0; s < N; s++) if (alloc_granted[s]) free_q[alloc_slot] <= 1'b0;
-      if (routing) refs_q[d.slot] <= $bits(refs_q[0])'($countones(enq));
-      if (class_free) free_q[d.slot] <= 1'b1;
-      for (int i = 0; i < SLOTS; i++) begin
-        logic [$bits(refs_q[0])-1:0] n;
-        n = '0;
-        for (int e = 0; e < N; e++) if (free[e] && free_slot[e] == SLOT_W'(i)) n += 1'b1;
-        if (n != '0) begin
-          refs_q[i] <= refs_q[i] - n;
-          if (refs_q[i] == n) free_q[i] <= 1'b1;
-        end
-      end
-    end
+    for (int i = 0; i < SLOTS; i++) refs_q[i] <= refs_q[i] - freed[i];
+    if (routing) refs_q[d.slot] <= $bits(refs_q[0])'($countones(enq));
   end
 
   assign busy = in_busy != '0 || class_busy || e_busy != '0;
 
+  if (1 << SLOT_W != SLOTS || 1 << QP_W != QDEPTH || 1 << IDX_W != ENTRIES ||
+      BANKS > SLOT_BEATS || SLOT_BEATS % BANKS != 0) begin : g_check_sizes
+    $error("SLOTS, QDEPTH, ENTRIES and BANKS are powers of two, BANKS up to %0d", SLOT_BEATS);
+  end
   if (NQUEUES * QDEPTH + N * INGRESS_SLOTS + CLASS_STAGES + N > SLOTS) begin : g_check
     $error("frames may have no slot: SLOTS is %0d", SLOTS);
   end
@@ -436,7 +484,7 @@ module dpu0_esw
   ) u_check (
       .clk,
       .rst_n     (ecpf_rst_n),
-      .free      (free_q),
+      .free      (free_slots),
       .in_holds,
       .in_slots,
       .class_holds,
@@ -449,7 +497,7 @@ module dpu0_esw
   );
 `else
   logic unused_holds;
-  assign unused_holds = ^{in_holds, in_slots, class_holds, class_slots};
+  assign unused_holds = ^{in_holds, in_slots, free_slots, class_holds, class_slots};
 `endif
 
   logic unused;
