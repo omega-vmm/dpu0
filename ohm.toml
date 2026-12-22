@@ -11,7 +11,16 @@ virtio_pci = "0.2"
 
 [chip]
 ethernet = true
-params = { QSIZE = 128 }
+# Small, for simulation: the flow table's rules and the connection table's
+# connections; the frames each vport's queue holds, and the packet buffer's
+# slots, which all the queues' and those under way take; and the buffer's
+# banks, each a 64-byte beat in and one out a cycle.
+params = { QSIZE = 128, ENTRIES = 16, CONNS = 1024, QDEPTH = 8, SLOTS = 64, BANKS = 1 }
+
+# For a 400 Gb/s uplink at 1 GHz: 400 Gb/s from it and 400 from the host are
+# 100 bytes a cycle into the packet buffer, and as many out.
+[chip.config.400g]
+params = { ENTRIES = 64, CONNS = 32768, QDEPTH = 32, SLOTS = 256, BANKS = 4 }
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [chip.pcie]

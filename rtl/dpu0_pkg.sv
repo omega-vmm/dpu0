@@ -1,6 +1,13 @@
 package dpu0_pkg;
 
-  localparam int QSIZE = dpu0_params_pkg::QSIZE;
+  // The chip's size, from [chip.params] of ohm.toml or a configuration's:
+  // each a power of two.
+  localparam int QSIZE   = dpu0_params_pkg::QSIZE;
+  localparam int ENTRIES = dpu0_params_pkg::ENTRIES;
+  localparam int CONNS   = dpu0_params_pkg::CONNS;
+  localparam int QDEPTH  = dpu0_params_pkg::QDEPTH;
+  localparam int SLOTS   = dpu0_params_pkg::SLOTS;
+  localparam int BANKS   = dpu0_params_pkg::BANKS;
 
   localparam logic [63:0] FEATURES = virtio_pkg::F_PLATFORM;
 
@@ -39,19 +46,20 @@ package dpu0_pkg;
   localparam logic [7:0] KEY_ARP  = 8'h10;
   localparam logic [7:0] CT_TRK = 8'h01, CT_EST = 8'h02, CT_RPL = 8'h04;
 
-  // The packet buffer: SLOTS slots of SLOT_BEATS beats, a frame to a slot.
+  // The packet buffer: SLOTS slots of SLOT_BEATS beats, a frame to a slot,
+  // in BANKS banks, which each take a beat and give one a cycle. A slot's
+  // beats are in one bank after another, so that frames under way at once
+  // seldom want the same.
   localparam int BEAT       = 64;
-  localparam int SLOTS      = 64;
   localparam int SLOT_BEATS = 32;
   localparam int SLOT_W     = $clog2(SLOTS);
   localparam int BEAT_W     = $clog2(SLOT_BEATS);
   localparam int BUF_W      = SLOT_W + BEAT_W;
   localparam int LEN_W      = $clog2(BEAT * SLOT_BEATS) + 1;
 
-  // The frames each vport's queue and the CPU port's hold, beyond which a
-  // frame for it is dropped. The queues, the ingresses, the egresses and
-  // the classifier's stages take fewer than SLOTS: a frame always has a slot.
-  localparam int QDEPTH = 8;
+  // Each vport's queue and the CPU port's hold QDEPTH frames, beyond which a
+  // frame for it is dropped. The queues, the ingresses, the egresses and the
+  // classifier's stages take fewer than SLOTS: a frame always has a slot.
 
   // The most slots an ingress has at once (dpu0_ingress), and the
   // classifier's stages (dpu0_classify), a frame to each.
@@ -66,7 +74,6 @@ package dpu0_pkg;
     logic [2:0]        vport;
   } desc_t;
 
-  localparam int ENTRIES = 16;
   localparam int IDX_W   = $clog2(ENTRIES);
 
   // A rule's action: with ct, to look the frame's connection up in zone
@@ -82,7 +89,6 @@ package dpu0_pkg;
   // The connection table (dpu0_ct): the connections it holds, CT_WAYS to a
   // set, and what is looked up in it, a zone and one direction's IPv4
   // protocol, and addresses and ports as they are in a key.
-  localparam int CONNS   = 4096;
   localparam int CT_WAYS = 4;
   localparam int CONN_W  = $clog2(CONNS);
 

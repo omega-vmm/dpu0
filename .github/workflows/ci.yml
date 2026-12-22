@@ -15,15 +15,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: omega-vmm/ohm/.github/actions/setup@f4c975696cd063182ee6eafee901d9a61e3f60e7
+      - uses: omega-vmm/ohm/.github/actions/setup@94fd475eae1a3db4484fb4860019f3629e8d99e9
       - run: ohm check
       - run: ohm synth
+      - run: ohm --config 400g check
+      - run: ohm --config 400g synth
 
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: omega-vmm/ohm/.github/actions/setup@f4c975696cd063182ee6eafee901d9a61e3f60e7
+      - uses: omega-vmm/ohm/.github/actions/setup@94fd475eae1a3db4484fb4860019f3629e8d99e9
       - run: ohm ci
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -31,3 +33,10 @@ jobs:
           name: check-logs
           path: target/test/
           if-no-files-found: ignore
+
+  scale:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: omega-vmm/ohm/.github/actions/setup@94fd475eae1a3db4484fb4860019f3629e8d99e9
+      - run: ohm --config 400g test --sim

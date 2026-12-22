@@ -34,9 +34,10 @@ that match are forwarded, replicated, dropped and counted in hardware.
 | | |
 | --- | --- |
 | [`rtl/dpu0_esw.sv`](rtl/dpu0_esw.sv) | The eSwitch: packet buffer, classifier and queues |
+| [`rtl/dpu0_slots.sv`](rtl/dpu0_slots.sv) | The packet buffer's free slots |
 | [`rtl/dpu0_table.sv`](rtl/dpu0_table.sv) | The flow table, ternary |
 | [`rtl/dpu0_classify.sv`](rtl/dpu0_classify.sv) | The classifier, a pipeline of a frame a cycle |
-| [`rtl/dpu0_ct.sv`](rtl/dpu0_ct.sv) | The connection table, 4,096 connections in RAM |
+| [`rtl/dpu0_ct.sv`](rtl/dpu0_ct.sv) | The connection table, a hash table in RAM |
 | [`rtl/dpu0_counters.sv`](rtl/dpu0_counters.sv) | The rules' and connections' counters |
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
 | [`driver/flower.c`](driver/flower.c) | tc flower and conntrack offload |
@@ -44,6 +45,23 @@ that match are forwarded, replicated, dropped and counted in hardware.
 | [`guest/dpu0-e2e`](guest/dpu0-e2e) | The lab's check, of Open vSwitch's offload from both sides |
 
 Each file's design notes are in its header comment.
+
+## Its size
+
+`[chip.params]` of [`ohm.toml`](ohm.toml) has the chip small, for simulation.
+`[chip.config.400g]` has the eSwitch of a 400 Gb/s uplink, and
+`ohm --config 400g` checks, tests or synthesizes that:
+
+| | Small | 400g |
+| --- | --- | --- |
+| Rules | 16 | 64 |
+| Connections, each direction an entry | 1,024 | 32,768 |
+| Frames a queue holds | 8 | 32 |
+| Packet buffer, 2 KiB slots | 64 | 256 |
+| Its bandwidth each way, a cycle | 64 bytes | 256 bytes |
+
+The driver reads the tables' sizes from the chip. The host's virtqueues do
+not scale yet: they take a chain at a time, whatever the size.
 
 ## License
 

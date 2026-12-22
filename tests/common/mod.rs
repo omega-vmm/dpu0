@@ -12,9 +12,8 @@ use virtio_host::driver::net::{HDR_LEN, Net, TXQ};
 pub(crate) const HOST_FNS: usize = 3;
 pub(crate) const VPORTS: u16 = 1 + HOST_FNS as u16;
 pub(crate) const POSTED: usize = 4;
-/// The frames each vport's queue and the CPU port's hold, as `dpu0_pkg`
-/// has it.
-pub(crate) const QDEPTH: usize = 8;
+/// The frames each vport's queue and the CPU port's hold.
+pub(crate) const QDEPTH: usize = dpu0::params::QDEPTH as usize;
 /// The CPU port's tag ahead of each frame, as `dpu0_esw` has it.
 const TAG_LEN: usize = 4;
 
