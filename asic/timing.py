@@ -39,7 +39,8 @@ CHIP = os.path.dirname(HERE)
 # Each block's module, where it is in the chip, and its own blocks, left out.
 BLOCKS = {
     "esw": ("dpu0_esw", "u_esw", ["classify"]),
-    "classify": ("dpu0_classify", "u_esw.u_classify", ["table"]),
+    "classify": ("dpu0_classify", "u_esw.u_classify", ["parser", "table"]),
+    "parser": ("dpu0_parser", "u_esw.u_classify.u_parser", []),
     "table": ("dpu0_table", "u_esw.u_classify.u_table", []),
     "host": ("dpu0_fns", "u_host", ["host_net", "host_virtio"]),
     "host_net": ("virtio_net", "u_host.u_net", []),

@@ -93,16 +93,18 @@ in the typical corner:
 
 | | Longest path, ps |
 | --- | --- |
-| Classifier and counters | 707 |
+| Classifier and counters | 718 |
+| virtio-net, the host's | 725 |
 | Flow table | 772 |
-| eSwitch's buffers and queues | 831 |
-| virtio-net, the host's | 1,378 |
-| Virtqueue engine, the host's | 1,745 |
+| Parser | 826 |
+| eSwitch's buffers and queues | 874 |
+| Virtqueue engine, the host's | 905 |
 
-So the eSwitch is within 1 GHz, by less than the 10% or so that chance moves
-these, and the virtqueue engine makes about half of it. In the slow corner the
-eSwitch takes 1,301 ps, the flow table 1,162 and the classifier 1,101. Wires'
-true lengths and paths between blocks are not in these.
+So the eSwitch is within 1 GHz, its parser and buffers by less than the 10% or
+so that chance moves these, and the virtqueue engine is 5 ps over. In the slow
+corner none is: the virtqueue engine takes 1,401 ps, the buffers 1,326, the
+parser 1,278, the flow table 1,162, virtio-net 1,150 and the classifier 1,118.
+Wires' true lengths and paths between blocks are not in these.
 
 ## License
 
