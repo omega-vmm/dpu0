@@ -22,12 +22,15 @@ QSIZE = 128
 ENTRIES = 16
 CONNS = 1024
 QDEPTH = 8
-SLOTS = 64
+SLOTS = 128
 BANKS = 1
 CHAINS = 4
 READS = 4
 TX_BEATS = 64
 RX_FRAMES = 2
+# The parser's program: its rows, and the headers deep it goes.
+PARSE_ROWS = 32
+PARSE_STEPS = 4
 
 # For a 400 Gb/s uplink at 1 GHz: 400 Gb/s from it and 400 from the host are
 # 100 bytes a cycle into the packet buffer, and as many out; and the host's

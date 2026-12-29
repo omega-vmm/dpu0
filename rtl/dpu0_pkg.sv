@@ -12,16 +12,21 @@ package dpu0_pkg;
   localparam int READS     = dpu0_params_pkg::READS;
   localparam int TX_BEATS  = dpu0_params_pkg::TX_BEATS;
   localparam int RX_FRAMES = dpu0_params_pkg::RX_FRAMES;
+  localparam int PARSE_ROWS  = dpu0_params_pkg::PARSE_ROWS;
+  localparam int PARSE_STEPS = dpu0_params_pkg::PARSE_STEPS;
 
   localparam logic [63:0] FEATURES = virtio_pkg::F_PLATFORM;
 
-  // A frame's key, as dpu0_parser parses it from its first beat, byte k of
-  // the key in bits 8k + 7:8k:
+  // A frame's key, as dpu0_parser parses it from its first beat with the
+  // program it has from reset, byte k of the key in bits 8k + 7:8k. Another
+  // program has bytes of its own but for 0, 17 and 18, and KEY_L4, without
+  // which a frame has no connection:
   //   0      ingress vport
   //   1      KEY_IPV4 | KEY_L4 | KEY_FRAG | KEY_FIRST_FRAG | KEY_ARP
   //   2-7    destination MAC        8-13   source MAC
   //   14-15  EtherType              16     IPv4 protocol
   //   17     chain                  18     CT_TRK | CT_EST | CT_RPL
+  //   19     more flags, a program's own
   //   20-23  IPv4 source            24-27  IPv4 destination
   //   28-29  TCP or UDP source port 30-31  TCP or UDP destination port
   // in the frame's byte order, and zero where the frame has no such field:
@@ -41,6 +46,7 @@ package dpu0_pkg;
 
   localparam int KEY_VPORT = 0, KEY_FLAGS = 1, KEY_DST_MAC = 2, KEY_SRC_MAC = 8,
                  KEY_ETHERTYPE = 14, KEY_IP_PROTO = 16, KEY_CHAIN = 17, KEY_CT = 18,
+                 KEY_FLAGS2 = 19,
                  KEY_IP_SRC = 20, KEY_IP_DST = 24, KEY_SRC_PORT = 28, KEY_DST_PORT = 30;
 
   localparam logic [7:0] KEY_IPV4 = 8'h01;
@@ -68,7 +74,7 @@ package dpu0_pkg;
   // The most slots an ingress has at once (dpu0_ingress), and the
   // classifier's stages (dpu0_classify), a frame to each.
   localparam int INGRESS_SLOTS = 3;
-  localparam int CLASS_STAGES = 11;
+  localparam int CLASS_STAGES = 10 + 2 * PARSE_STEPS;
 
   // A frame in the packet buffer: its slot and bytes, and the vport it came
   // in on or, a packet-out, is to go out of.
@@ -102,16 +108,56 @@ package dpu0_pkg;
     logic [95:0] tuple;
   } conn_t;
 
+  // A row of the parser's program (dpu0_parser). It is taken in state
+  // `state`, with `need` bytes of the frame left, by a header whose bytes
+  // sel, chosen by the row before, are `value` where `mask` is set. It copies
+  // fields to the key, each `len` bytes of the header from `src` to the
+  // key's from `dst`, none if zero; sets the key's flags, bytes KEY_FLAGS and
+  // KEY_FLAGS2; and marks the frame, with slow, as one conntrack must see.
+  // Then it is done, or goes `advance` bytes on, and with ihl four times the
+  // low half of the header's first byte more, to state `next`, whose rows
+  // match bytes `sel`.
+  localparam int PARSE_WINDOW = 32;
+  localparam int PARSE_FIELDS = 4;
+
+  typedef logic [3:0][4:0] sel_t;
+
+  typedef struct packed {
+    logic [5:0] len;
+    logic [4:0] dst;
+    logic [4:0] src;
+  } field_t;
+
+  typedef struct packed {
+    logic                      valid;
+    logic [3:0]                state;
+    logic [3:0][7:0]           value;
+    logic [3:0][7:0]           mask;
+    logic [6:0]                need;
+    logic                      done;
+    logic                      slow;
+    logic                      ihl;
+    logic [3:0]                next;
+    logic [5:0]                advance;
+    sel_t                      sel;
+    logic [15:0]               flags;
+    field_t [PARSE_FIELDS-1:0] fields;
+  } row_t;
+
   // A command of the eSwitch manager's controlq (dpu0_ctrl), held until its
   // result, to entry `entry` of the flow table or, with ct, the connection
-  // table. OP_SET puts a rule, key, mask and action, in its entry, or a
+  // table or, with parser, of the parser's program. OP_SET puts a rule, key,
+  // mask and action, in its entry, or a
   // connection, key, zone and reply, where it has a place, and clears its
   // counters; OP_DEL takes the entry's out; and OP_READ reads its counters.
-  typedef enum logic [1:0] {OP_SET, OP_DEL, OP_READ} op_t;
+  // The parser's OP_SET and OP_DEL are of the program not in use, and
+  // OP_COMMIT, with its first header's sel, puts that in use.
+  typedef enum logic [1:0] {OP_SET, OP_DEL, OP_READ, OP_COMMIT} op_t;
 
   typedef struct packed {
     logic             valid;
     logic             ct;
+    logic             parser;
     op_t              op;
     logic [15:0]      entry;
     logic [KEY_W-1:0] key;
@@ -119,6 +165,8 @@ package dpu0_pkg;
     action_t          action;
     logic [15:0]      zone;
     logic             reply;
+    row_t             row;
+    sel_t             sel;
   } cmd_t;
 
   // Its result, for a cycle, done: whether it was carried out, as it is but

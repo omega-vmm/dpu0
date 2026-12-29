@@ -35,6 +35,7 @@ that match are forwarded, replicated, dropped and counted in hardware.
 | | |
 | --- | --- |
 | [`rtl/dpu0_esw.sv`](rtl/dpu0_esw.sv) | The eSwitch: packet buffer, classifier and queues |
+| [`rtl/dpu0_parser.sv`](rtl/dpu0_parser.sv) | The parser, its program loaded at run time |
 | [`rtl/dpu0_slots.sv`](rtl/dpu0_slots.sv) | The packet buffer's free slots |
 | [`rtl/dpu0_table.sv`](rtl/dpu0_table.sv) | The flow table, ternary |
 | [`rtl/dpu0_classify.sv`](rtl/dpu0_classify.sv) | The classifier, a pipeline of a frame a cycle |
@@ -47,6 +48,17 @@ that match are forwarded, replicated, dropped and counted in hardware.
 
 Each file's design notes are in its header comment.
 
+## Its parser
+
+The parser runs a program, as a P4 parser compiles to: rows matched, in each
+of its steps, against the state it is in and four bytes of the header it is
+at, which put fields in the flow table's key. From reset it has the one that
+the driver's rules are for. Commands on the controlq write another and swap
+it in between two frames ([`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) has their
+layout). It sees a frame's first 64 bytes, and fills a key of 32. The rest of
+a P4 pipeline, its tables, its actions and a compiler, is still to come, and
+the driver does not load programs yet.
+
 ## Its size
 
 `[chip.params]` of [`ohm.toml`](ohm.toml) has the chip small, for simulation.
@@ -58,7 +70,8 @@ Each file's design notes are in its header comment.
 | Rules | 16 | 64 |
 | Connections, each direction an entry | 1,024 | 32,768 |
 | Frames a queue holds | 8 | 32 |
-| Packet buffer, 2 KiB slots | 64 | 256 |
+| Packet buffer, 2 KiB slots | 128 | 256 |
+| Parser's rows, and its steps | 32, 4 | 32, 4 |
 | Its bandwidth each way, a cycle | 64 bytes | 256 bytes |
 | Descriptors a virtqueue has | 128 | 256 |
 | Chains of one under way at once | 4 | 128 |
