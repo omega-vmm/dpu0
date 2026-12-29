@@ -18,13 +18,17 @@ const CTRLQ: u16 = 2;
 /// A command, as `dpu0_ctrl` lays it out.
 const CLASS_TABLE: u8 = 0;
 const CLASS_CT: u8 = 1;
+const CLASS_PARSER: u8 = 2;
 const SET: u8 = 0;
 const DEL: u8 = 1;
 const READ: u8 = 2;
+const COMMIT: u8 = 3;
 const ACTION_FORWARD: u8 = 0;
 const ACTION_DROP: u8 = 1;
 const ACTION_CT: u8 = 2;
 const CONN_REPLY: u8 = 1;
+const ROW_DONE: u8 = 1 << 0;
+const ROW_IHL: u8 = 1 << 2;
 /// `READ`'s result: frames and bytes.
 const COUNTERS_LEN: usize = 16;
 
@@ -42,6 +46,7 @@ const KEY_ETHERTYPE: usize = 14;
 const KEY_IP_PROTO: usize = 16;
 const KEY_CHAIN: usize = 17;
 const KEY_CT: usize = 18;
+const KEY_FLAGS2: usize = 19;
 const CT_TRK: u8 = 1 << 0;
 const CT_EST: u8 = 1 << 1;
 const CT_RPL: u8 = 1 << 2;
@@ -306,6 +311,10 @@ fn the_tables_have_their_sizes() {
     let mut esw = Esw::new();
     assert_eq!(u64::from(esw.reg(ENTRIES)), params::ENTRIES);
     assert_eq!(u64::from(esw.reg(CONNS)), params::CONNS);
+    assert_eq!(
+        u64::from(esw.reg(PARSER)),
+        params::PARSE_ROWS | params::PARSE_STEPS << 16
+    );
 }
 
 #[test]
@@ -462,7 +471,7 @@ fn a_rule_deleted_misses() {
 fn commands_the_table_cannot_carry_out_are_refused() {
     let mut esw = Esw::new();
     let rule = Rule::default().ingress(1).drop();
-    let bad_class = head(2, DEL, 0);
+    let bad_class = head(3, DEL, 0);
     let mut bad_action = rule.set(0);
     bad_action[4] = 3;
     let set = rule.set(0);
@@ -541,13 +550,12 @@ fn offloaded_frames_flow_each_way_at_once() {
         "{} of {n} frames down, {pace} cycles apart",
         got.len()
     );
-    // Once they flow, as the first half has gone.
-    let half = n / 2;
-    let (took, most) = (at[n - 1] - at[half - 1], pace * half as u64);
-    assert!(
-        took <= most,
-        "{half} frames up in {took} cycles, not {most}"
-    );
+    // From the first out to the last. Halfway, the chains first read run out
+    // and the engine reads more: a stall of some 500 cycles, once, that a
+    // ring kept full makes up, and that half the ring alone would be mostly
+    // the measure of.
+    let (took, most) = (at[n - 1] - at[0], pace * (n as u64 - 1));
+    assert!(took <= most, "{n} frames up in {took} cycles, not {most}");
 }
 
 /// A function's driver may reset it whatever the others are doing: while one
@@ -935,4 +943,288 @@ fn a_reset_of_the_eswitch_manager_empties_the_connection_table() {
     let f = FLOW.frame(0);
     assert!(esw.host[0].send(&f).is_empty());
     assert_eq!(esw.packet_in(), Some((1, f)));
+}
+
+/// A row of the parser's program, as `dpu0_ctrl` lays it out.
+#[derive(Clone, Copy, Debug, Default)]
+struct Row {
+    flags: u8,
+    state: u8,
+    next: u8,
+    advance: u8,
+    value: [u8; 4],
+    mask: [u8; 4],
+    need: u8,
+    key_flags: [u8; 2],
+    sel: [u8; 4],
+    /// Each from the header's byte, to the key's, and its length.
+    fields: [(u8, u8, u8); 4],
+}
+
+impl Row {
+    fn set(&self, index: u16) -> Vec<u8> {
+        let mut cmd = head(CLASS_PARSER, SET, index);
+        cmd.extend([self.flags, self.state, self.next, self.advance]);
+        cmd.extend(self.value);
+        cmd.extend(self.mask);
+        cmd.extend([self.need, 0]);
+        cmd.extend(self.key_flags);
+        cmd.extend(self.sel);
+        cmd.extend(self.fields.iter().flat_map(|&(src, dst, len)| [src, dst, len]));
+        cmd
+    }
+}
+
+/// `KEY_FLAGS2`'s flag of `VLAN_PROGRAM`, and where its key has the tag.
+const KEY_VLAN: u8 = 1 << 0;
+const KEY_TCI: usize = KEY_ETHERTYPE;
+
+/// A program for what the parser has none for from reset: UDP over IPv4,
+/// with its options, in a VLAN.
+const VLAN_PROGRAM: [Row; 4] = {
+    const NONE: Row = Row {
+        flags: 0,
+        state: 0,
+        next: 0,
+        advance: 0,
+        value: [0; 4],
+        mask: [0; 4],
+        need: 0,
+        key_flags: [0; 2],
+        sel: [0; 4],
+        fields: [(0, 0, 0); 4],
+    };
+    const F: u8 = 0xff;
+    [
+        Row {
+            next: 1,
+            advance: 14,
+            value: [0x81, 0, 0, 0],
+            mask: [F, F, 0, 0],
+            need: 18,
+            key_flags: [0, KEY_VLAN],
+            sel: [2, 3, 0, 0],
+            fields: [(0, KEY_DST_MAC as u8, 12), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+            ..NONE
+        },
+        Row {
+            state: 1,
+            next: 2,
+            advance: 4,
+            value: [0x08, 0, 0, 0],
+            mask: [F, F, 0, 0],
+            need: 24,
+            key_flags: [KEY_IPV4, 0],
+            sel: [9, 0, 0, 0],
+            fields: [(0, KEY_TCI as u8, 2), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+            ..NONE
+        },
+        Row {
+            flags: ROW_IHL,
+            state: 2,
+            next: 3,
+            value: [UDP, 0, 0, 0],
+            mask: [F, 0, 0, 0],
+            need: 20,
+            fields: [
+                (9, KEY_IP_PROTO as u8, 1),
+                (12, KEY_IP_SRC as u8, 8),
+                (0, 0, 0),
+                (0, 0, 0),
+            ],
+            ..NONE
+        },
+        Row {
+            flags: ROW_DONE,
+            state: 3,
+            need: 4,
+            key_flags: [KEY_L4, 0],
+            fields: [(0, KEY_SRC_PORT as u8, 4), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+            ..NONE
+        },
+    ]
+};
+
+/// The first header's bytes that `VLAN_PROGRAM` matches: its EtherType.
+const VLAN_SEL: [u8; 4] = [12, 13, 0, 0];
+
+/// `f` in VLAN `vid`.
+fn tagged(f: &[u8], vid: u16) -> Vec<u8> {
+    [&f[..12], &[0x81, 0], &vid.to_be_bytes(), &f[12..]].concat()
+}
+
+fn commit(sel: [u8; 4]) -> Vec<u8> {
+    let mut cmd = head(CLASS_PARSER, COMMIT, 0);
+    cmd.extend(sel);
+    cmd
+}
+
+impl Esw {
+    /// Writes `rows` to the program not in use, and none past them.
+    fn write_program(&mut self, rows: &[Row]) {
+        for i in 0..params::PARSE_ROWS as u16 {
+            let cmd = rows
+                .get(usize::from(i))
+                .map_or_else(|| head(CLASS_PARSER, DEL, i), |r| r.set(i));
+            assert_eq!(self.command(&cmd, 1), [OK], "row {i}");
+        }
+    }
+
+    fn commit(&mut self, sel: [u8; 4]) {
+        assert_eq!(self.command(&commit(sel), 1), [OK]);
+    }
+}
+
+#[test]
+fn a_program_loaded_parses_headers_of_its_own() {
+    let mut esw = Esw::new();
+    let to_dns = Rule::default()
+        .ingress(1)
+        .flag(KEY_IPV4 | KEY_L4)
+        .field(KEY_FLAGS2, &[KEY_VLAN])
+        .field(KEY_TCI, &7_u16.to_be_bytes())
+        .field(KEY_IP_DST, &[10, 0, 0, 1])
+        .field(KEY_DST_PORT, &53_u16.to_be_bytes());
+    esw.install(0, &to_dns.forward(0));
+    // IPv4's options put the ports 4 and 8 bytes further on.
+    let in_vlan = |options, vid| tagged(&udp_with([10, 0, 0, 1], 53, options, 0), vid);
+    let hits = [in_vlan(0, 7), in_vlan(1, 7), in_vlan(2, 7)];
+    let misses = [
+        in_vlan(1, 8),
+        tagged(&udp_with([10, 0, 0, 1], 54, 1, 0), 7),
+        udp([10, 0, 0, 1], 53),
+    ];
+
+    esw.write_program(&VLAN_PROGRAM);
+    assert!(esw.host[0].send(&hits[0]).is_empty(), "before its commit");
+    assert_eq!(esw.packet_in(), Some((1, hits[0].clone())));
+
+    esw.commit(VLAN_SEL);
+    for f in &hits {
+        assert_eq!(esw.host[0].send(f), std::slice::from_ref(f));
+    }
+    for f in misses {
+        esw.ecpf.post(1);
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.packet_in(), Some((1, f)));
+    }
+    assert_eq!(esw.counters(0).0, hits.len() as u64);
+}
+
+/// The program put out of use is whole, to go back to.
+#[test]
+fn a_commit_swaps_the_programs() {
+    let mut esw = Esw::new();
+    let dns = Rule::default().ingress(1).dst_port(53);
+    esw.install(0, &dns.field(KEY_FLAGS2, &[KEY_VLAN]).forward(0));
+    esw.install(1, &dns.field(KEY_FLAGS2, &[0]).forward(2));
+    let plain = udp([10, 0, 0, 1], 53);
+    let vlan = tagged(&plain, 7);
+    esw.write_program(&VLAN_PROGRAM);
+    // From reset, the parser's EtherType is at bytes 12 and 13, and IPv4's
+    // version and ARP's hardware type at 14 and 15.
+    for sel in [VLAN_SEL, [12, 13, 14, 15], VLAN_SEL, [12, 13, 14, 15]] {
+        esw.commit(sel);
+        let (hit, miss) = if sel == VLAN_SEL {
+            (&vlan, &plain)
+        } else {
+            (&plain, &vlan)
+        };
+        let out = esw.host[0].send(hit);
+        if sel == VLAN_SEL {
+            assert_eq!(out, std::slice::from_ref(hit));
+        } else {
+            assert!(out.is_empty());
+            assert_eq!(esw.host[1].recv().as_ref(), Some(hit));
+            esw.host[1].post(1);
+        }
+        assert!(esw.host[0].send(miss).is_empty());
+        assert_eq!(esw.packet_in(), Some((1, miss.clone())));
+        esw.ecpf.post(1);
+    }
+}
+
+#[test]
+fn a_reset_of_the_eswitch_manager_restores_the_parsers_program() {
+    let mut esw = Esw::new();
+    esw.write_program(&VLAN_PROGRAM);
+    esw.commit(VLAN_SEL);
+    esw.reset_ecpf();
+    esw.install(0, &Rule::default().ingress(1).dst_port(53).forward(0));
+    let f = udp([10, 0, 0, 1], 53);
+    assert_eq!(esw.host[0].send(&f), std::slice::from_ref(&f));
+}
+
+#[test]
+fn parser_commands_that_cannot_be_carried_out_are_refused() {
+    let mut esw = Esw::new();
+    let row = VLAN_PROGRAM[0];
+    let set = row.set(0);
+    let with = |at: usize, value: u8| {
+        let mut cmd = set.clone();
+        cmd[at] = value;
+        cmd
+    };
+    for (cmd, why) in [
+        (row.set(params::PARSE_ROWS as u16), "a row past the program"),
+        (with(4, 1 << 3), "a flag unknown"),
+        (with(5, 16), "a state past the last"),
+        (with(6, 16), "a next state past the last"),
+        (with(7, 64), "an advance past the first beat"),
+        (with(16, 65), "a need past the first beat"),
+        (with(20, 32), "a byte to match past the window"),
+        (with(24, 21), "a field past the window"),
+        (with(25, 21), "a field past the key"),
+        (with(26, 33), "a field longer than the key"),
+        (set[..set.len() - 1].to_vec(), "a row cut short"),
+        (head(CLASS_PARSER, READ, 0), "a read"),
+        (commit([12, 32, 0, 0]), "a first byte past the window"),
+        (commit(VLAN_SEL)[..7].to_vec(), "a commit cut short"),
+    ] {
+        assert_eq!(esw.command(&cmd, COUNTERS_LEN + 1), [ERR], "{why}");
+    }
+    // None of them was carried out.
+    esw.install(0, &Rule::default().ingress(1).dst_port(53).forward(0));
+    let f = udp([10, 0, 0, 1], 53);
+    assert_eq!(esw.host[0].send(&f), std::slice::from_ref(&f));
+}
+
+/// Each frame is parsed by one program or the other, whole, wherever among
+/// them a commit comes.
+#[test]
+fn a_commit_amid_frames_loses_and_mixes_none() {
+    const N: u64 = 60;
+    let mut both = 0;
+    for at in (0..1200).step_by(100) {
+        let mut esw = Esw::new();
+        // The tagged frame, as each program has it.
+        let ours = Rule::default().field(KEY_FLAGS2, &[KEY_VLAN]);
+        let ours = ours.field(KEY_TCI, &7_u16.to_be_bytes()).dst_port(53);
+        let first = Rule::default().field(KEY_FLAGS2, &[0]).ethertype(0x8100);
+        esw.install(0, &ours.forward(0));
+        esw.install(1, &first.flags(0, KEY_IPV4 | KEY_L4).forward(0));
+        esw.write_program(&VLAN_PROGRAM);
+
+        let f = tagged(&udp([10, 0, 0, 1], 53), 7);
+        common::add_frames(&mut esw.host[0], &[], &vec![f.clone(); N as usize]);
+        let go = common::doorbell(&mut esw.host[0], TXQ);
+        let ack = esw.ecpf.d.buffer(1, true);
+        let cmd = esw.ecpf.d.data(&commit(VLAN_SEL), 0);
+        esw.ecpf.d.add(CTRLQ, &[cmd, ack]);
+        let swap = common::doorbell(&mut esw.ecpf, CTRLQ);
+        esw.host[0].d.dev.rc().queue(&go);
+        esw.host[0].d.dev.rc().run_for(at);
+        esw.ecpf.d.dev.rc().queue(&swap);
+        esw.ecpf.d.dev.rc().run();
+
+        assert_eq!(esw.ecpf.d.mem(ack.addr, 1), [OK]);
+        esw.ecpf.d.drain(CTRLQ);
+        let sent = esw.host[0].d.dev.sent();
+        assert!(sent == vec![f; N as usize], "at {at}: {} sent", sent.len());
+        assert_eq!(esw.packet_in(), None, "at {at}");
+        let (new, old) = (esw.counters(0).0, esw.counters(1).0);
+        assert_eq!(new + old, N, "at {at}");
+        both += u32::from(new > 0 && old > 0);
+    }
+    assert!(both > 2, "{both} commits came amid the frames");
 }

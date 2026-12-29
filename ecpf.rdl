@@ -18,4 +18,9 @@ addrmap dpu0_ecpf_regs {
         desc = "The connection table's connections.";
         field { sw = r; hw = w; } CONNS[15:0];
     } CONNS @ 0x50;
+    reg {
+        desc = "The parser's program: its rows, and the steps a frame takes.";
+        field { sw = r; hw = w; } ROWS[15:0];
+        field { sw = r; hw = w; } STEPS[31:16];
+    } PARSER @ 0x54;
 };
