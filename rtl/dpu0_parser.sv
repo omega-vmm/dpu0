@@ -7,9 +7,11 @@
 // none matches, and has the key it has by then. A header past the first
 // beat, or the frame's end, is zeros, and a row that needs it does not match.
 //
-// It takes a frame a cycle, a step of it two cycles: one to match the rows,
-// and one to take the first. key and tcp_ctl are those of the frame
-// 2 * PARSE_STEPS cycles before, and vport that frame's, given then.
+// It takes a frame a cycle, a step of it PARSE_CYCLES cycles: to match the
+// rows, to find the first that does, to read it, to see what of it each byte of the key
+// takes, and to take it. key and tcp_ctl are
+// those of the frame PARSE_CYCLES * PARSE_STEPS cycles before, and vport that
+// frame's, given then.
 //
 // There are two programs. A frame keeps to that in use as it comes in, and
 // set and del write the other, which commit puts in use from the next cycle's
@@ -47,10 +49,6 @@ module dpu0_parser
   localparam sel_t SEL_IPV4     = {5'd9, 5'd7, 5'd6, 5'd0};
   localparam sel_t SEL_TCP      = {5'd13, 5'd13, 5'd13, 5'd13};
   localparam sel_t SEL_ARP      = {5'd3, 5'd2, 5'd1, 5'd0};
-
-  function automatic field_t field(logic [4:0] src, logic [4:0] dst, logic [5:0] n);
-    return '{len: n, dst: dst, src: src};
-  endfunction
 
   function automatic row_t default_row(int i);
     row_t r;
@@ -143,26 +141,37 @@ module dpu0_parser
     return r;
   endfunction
 
-  // The programs, that in use, and the first header's sel.
-  row_t [PARSE_ROWS-1:0] rows_q[2];
-  logic                  use_q;
-  sel_t                  sel_q;
+  // The programs, that in use, and the first header's sel. A row is written a
+  // cycle late, and reset by a register of its own, for the many it goes to:
+  // no command or frame is so soon after as to see it.
+  row_t [PARSE_ROWS-1:0]                 rows_q[2];
+  logic                                  use_q;
+  sel_t                                  sel_q;
+  row_t                                  row_q;
+  logic [1:0][PARSE_ROWS-1:0]            set_q, del_q;
+  (* keep *) logic [1:0][PARSE_ROWS-1:0] rst_q;
 
   always_ff @(posedge clk) begin
+    row_q <= row;
+    for (int p = 0; p < 2; p++) begin
+      for (int i = 0; i < PARSE_ROWS; i++) begin
+        set_q[p][i] <= set && use_q != 1'(p) && entry == ROW_W'(i);
+        del_q[p][i] <= del && use_q != 1'(p) && entry == ROW_W'(i);
+        rst_q[p][i] <= rst;
+        if (set_q[p][i]) rows_q[p][i] <= row_q;
+        if (del_q[p][i]) rows_q[p][i].valid <= 1'b0;
+        if (rst_q[p][i]) begin
+          if (p == 0) rows_q[p][i] <= default_row(i);
+          else rows_q[p][i].valid <= 1'b0;
+        end
+      end
+    end
     if (rst) begin
       use_q <= 1'b0;
       sel_q <= SEL_ETHERNET;
-      for (int i = 0; i < PARSE_ROWS; i++) begin
-        rows_q[0][i] <= default_row(i);
-        rows_q[1][i] <= '0;
-      end
-    end else begin
-      if (set) rows_q[!use_q][entry] <= row;
-      if (del) rows_q[!use_q][entry].valid <= 1'b0;
-      if (commit) begin
-        use_q <= !use_q;
-        sel_q <= sel;
-      end
+    end else if (commit) begin
+      use_q <= !use_q;
+      sel_q <= sel;
     end
   end
 
@@ -199,15 +208,21 @@ module dpu0_parser
   end
 
   for (genvar s = 0; s < PARSE_STEPS; s++) begin : g_step
-    step_t                 a, b_q, n;
-    logic [PARSE_ROWS-1:0] match_q, first;
-    logic [3:0][7:0]       bytes;
-    row_t                  r;
-    logic [6:0]            by;
+    step_t                   a, b_q, f_q, c_q, d_q, n;
+    logic [PARSE_ROWS-1:0]   match_q, first, first_q;
+    logic [3:0][7:0]         bytes;
+    /* verilator lint_off UNUSEDSIGNAL */
+    row_t                    found, r;  // r without what it matched by
+    /* verilator lint_on UNUSEDSIGNAL */
+    // What a key's byte takes: the header's byte `from`, if any.
+    logic [KEY_LEN-1:0]      take, take_q;
+    logic [KEY_LEN-1:0][4:0] from, from_q;
+    logic [6:0]              by, by_q;
+    logic [15:0]             flags_q;
 
     assign a = at[s];
 
-    always_comb for (int i = 0; i < 4; i++) bytes[i] = a.head[a.sel[i]];
+    always_comb for (int i = 0; i < 4; i++) bytes[i] = a.head[{1'b0, a.sel[i]}];
 
     always_ff @(posedge clk) begin
       b_q <= a;
@@ -218,30 +233,58 @@ module dpu0_parser
       end
     end
 
-    assign first = match_q & (~match_q + 1'b1);
+    // The first that matches: none before it does.
+    for (genvar i = 0; i < PARSE_ROWS; i++) begin : g_first
+      assign first[i] = match_q[i] && (match_q & ((PARSE_ROWS'(1) << i) - 1'b1)) == '0;
+    end
 
     always_comb begin
-      r = '0;
-      for (int i = 0; i < PARSE_ROWS; i++) r |= {$bits(row_t) {first[i]}} & rows_q[b_q.prog][i];
+      found = '0;
+      for (int i = 0; i < PARSE_ROWS; i++) begin
+        found |= {$bits(row_t) {first_q[i]}} & rows_q[f_q.prog][i];
+      end
+    end
 
-      by = 7'(r.advance) + (r.ihl ? 7'({b_q.head[0][3:0], 2'b00}) : 7'd0);
+    always_ff @(posedge clk) begin
+      f_q     <= b_q;
+      first_q <= first;
+      c_q     <= f_q;
+      r       <= found;
+    end
 
-      n       = b_q;
-      n.done  = b_q.done || !r.valid || r.done;
-      n.state = r.next;
-      n.sel   = r.sel;
-      n.head  = b_q.head >> {by, 3'b000};
-      n.left  = b_q.left > by ? b_q.left - by : 7'd0;
-      n.slow  = b_q.slow || r.slow;
+    always_comb begin
+      by   = 7'(r.advance) + (r.ihl ? 7'({c_q.head[0][3:0], 2'b00}) : 7'd0);
+      take = '0;
+      from = '0;
       for (int k = 0; k < KEY_LEN; k++) begin
         for (int f = 0; f < PARSE_FIELDS; f++) begin
-          if (k >= int'(r.fields[f].dst) && k < int'(r.fields[f].dst) + int'(r.fields[f].len)) begin
-            n.key[k] = b_q.head[5'(k)-r.fields[f].dst+r.fields[f].src];
+          if (6'(k) >= 6'(r.fields[f].dst) && 6'(k) < r.fields[f].upto) begin
+            take[k] = 1'b1;
+            from[k] |= 5'(k) + r.fields[f].by;
           end
         end
       end
-      n.key[KEY_FLAGS]  = b_q.key[KEY_FLAGS] | r.flags[7:0];
-      n.key[KEY_FLAGS2] = b_q.key[KEY_FLAGS2] | r.flags[15:8];
+    end
+
+    always_ff @(posedge clk) begin
+      d_q       <= c_q;
+      d_q.done  <= c_q.done || !r.valid || r.done;
+      d_q.state <= r.next;
+      d_q.sel   <= r.sel;
+      d_q.slow  <= c_q.slow || r.slow;
+      by_q      <= by;
+      take_q    <= take;
+      from_q    <= from;
+      flags_q   <= r.flags;
+    end
+
+    always_comb begin
+      n      = d_q;
+      n.head = d_q.head >> {by_q, 3'b000};
+      n.left = d_q.left > by_q ? d_q.left - by_q : 7'd0;
+      for (int k = 0; k < KEY_LEN; k++) if (take_q[k]) n.key[k] = d_q.head[{1'b0, from_q[k]}];
+      n.key[KEY_FLAGS]  = d_q.key[KEY_FLAGS] | flags_q[7:0];
+      n.key[KEY_FLAGS2] = d_q.key[KEY_FLAGS2] | flags_q[15:8];
       n.key[KEY_VPORT]  = '0;
       n.key[KEY_CHAIN]  = '0;
       n.key[KEY_CT]     = '0;

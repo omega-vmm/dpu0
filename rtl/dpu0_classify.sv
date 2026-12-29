@@ -56,7 +56,7 @@ module dpu0_classify
     output logic                         busy
 );
 
-  localparam int S_IN = 0, S_KEY = S_IN + 2 * PARSE_STEPS, S_RULE = S_KEY + 2,
+  localparam int S_IN = 0, S_KEY = S_IN + PARSE_CYCLES * PARSE_STEPS, S_RULE = S_KEY + 2,
                  S_CONN = S_RULE + 4, S_AGAIN = S_CONN + 2, S_DEST = S_AGAIN + 1;
   // A command's counters are read, and then their sums known, each half in
   // a cycle.

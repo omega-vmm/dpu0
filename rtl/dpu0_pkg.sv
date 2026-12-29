@@ -71,10 +71,13 @@ package dpu0_pkg;
   // frame for it is dropped. The queues, the ingresses, the egresses and the
   // classifier's stages take fewer than SLOTS: a frame always has a slot.
 
+  // The cycles each of the parser's steps takes (dpu0_parser).
+  localparam int PARSE_CYCLES = 5;
+
   // The most slots an ingress has at once (dpu0_ingress), and the
   // classifier's stages (dpu0_classify), a frame to each.
   localparam int INGRESS_SLOTS = 3;
-  localparam int CLASS_STAGES = 10 + 2 * PARSE_STEPS;
+  localparam int CLASS_STAGES = 10 + PARSE_CYCLES * PARSE_STEPS;
 
   // A frame in the packet buffer: its slot and bytes, and the vport it came
   // in on or, a packet-out, is to go out of.
@@ -122,11 +125,18 @@ package dpu0_pkg;
 
   typedef logic [3:0][4:0] sel_t;
 
+  // A field: the key's bytes from dst to before upto, each from the header's
+  // byte `by` past its own number, modulo PARSE_WINDOW. No two of a row's are
+  // to have a byte in common.
   typedef struct packed {
-    logic [5:0] len;
+    logic [5:0] upto;
     logic [4:0] dst;
-    logic [4:0] src;
+    logic [4:0] by;
   } field_t;
+
+  function automatic field_t field(logic [4:0] src, logic [4:0] dst, logic [5:0] len);
+    return '{upto: 6'(dst) + len, dst: dst, by: src - dst};
+  endfunction
 
   typedef struct packed {
     logic                      valid;

@@ -21,7 +21,8 @@
 //   7     advance                   8-11  value
 //   12-15 mask                      16    need
 //   18    the key's flags           19    its KEY_FLAGS2
-//   20-23 sel                       24-35 four fields: src, dst and len
+//   20-23 sel                       24-35 four fields: src, dst and len,
+//         none with a byte of the key another has
 // The parser's SET and DEL are of the program not in use, which COMMIT, 8
 // bytes in all, puts in use for every frame after it, and the other out:
 //   4-7   the first header's sel
@@ -142,7 +143,7 @@ module dpu0_ctrl
       if (b(4 + i) >= 8'(PARSE_WINDOW)) sel_ok = 1'b0;
     end
     for (int i = 0; i < PARSE_FIELDS; i++) begin
-      row.fields[i] = '{src: b(24 + 3*i)[4:0], dst: b(25 + 3*i)[4:0], len: b(26 + 3*i)[5:0]};
+      row.fields[i] = field(b(24 + 3*i)[4:0], b(25 + 3*i)[4:0], b(26 + 3*i)[5:0]);
       if (b(24 + 3*i) >= 8'(PARSE_WINDOW) || b(25 + 3*i) >= 8'(KEY_LEN) ||
           b(26 + 3*i) > 8'(KEY_LEN) ||
           9'(b(24 + 3*i)) + 9'(b(26 + 3*i)) > 9'(PARSE_WINDOW) ||
