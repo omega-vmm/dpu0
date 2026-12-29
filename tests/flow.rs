@@ -6,7 +6,7 @@ mod common;
 use common::{Esw, VPORTS};
 use dpu0::ecpf::regs::*;
 use dpu0::params;
-use ohm_test::wide;
+use ohm_test::wide::{self, Link};
 use pci_host::{BAR0, Wire};
 use pcie_link::tlp::Request;
 use virtio_bindings::virtio_net::{VIRTIO_NET_ERR, VIRTIO_NET_OK};
@@ -503,6 +503,9 @@ fn commands_the_table_cannot_carry_out_are_refused() {
 fn offloaded_frames_flow_each_way_at_once() {
     const LEN: usize = 1492;
     const LATENCY: u64 = 500;
+    /// The clock's, in ps, of 1 GHz.
+    const PERIOD: u64 = 1000;
+    const LINK: Link = Link::ideal(LATENCY * PERIOD);
     let pace = 31.max(6 * LATENCY / params::CHAINS);
     let mut esw = Esw::new();
     esw.install(0, &Rule::default().ingress(0).forward(1));
@@ -513,7 +516,7 @@ fn offloaded_frames_flow_each_way_at_once() {
     let down: Vec<_> = (0..n).map(|i| numbered(B, i)).collect();
     let up: Vec<_> = (0..n).map(|i| numbered(A, i)).collect();
     common::queue_frames(&mut esw.host[0], &[], &up);
-    let (sent, at) = wide::run(&mut esw.host[0].d.dev.rc(), LATENCY, |rc| {
+    let (sent, at) = wide::run(&mut esw.host[0].d.dev.rc(), LINK, PERIOD, |rc| {
         let (mut sent, mut at) = (Vec::new(), Vec::new());
         let mut coming = down.iter();
         let mut cycle = 0;

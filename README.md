@@ -13,7 +13,8 @@ ohm ci           # every test, in a fresh lab
 ohm synth
 ```
 
-A lab needs `/dev/kvm` and Docker.
+A lab needs Docker, and on Linux `/dev/kvm`. It runs on macOS on Apple silicon
+too.
 
 ## The chip
 

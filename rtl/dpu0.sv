@@ -14,6 +14,8 @@ module dpu0 #(
     input  logic       ecpf_rst_n,
     input  pcie_pkg::fns_t fn_active,
     input  pcie_pkg::fns_t ecpf_fn_active,
+    input  pcie_pkg::fns_t bus_master,
+    input  pcie_pkg::fns_t ecpf_bus_master,
     output logic       busy,
     `PCIE_BAR0,
     `PCIE_DMA,
@@ -34,7 +36,8 @@ module dpu0 #(
   localparam int VPORTS  = 1 + HOST_NF;
 
 `define DPU0_LINK(p) \
-    .rst_n(p``rst_n), .fn_active(p``fn_active), .s_axil_awvalid(p``s_axil_awvalid), \
+    .rst_n(p``rst_n), .fn_active(p``fn_active), .bus_master(p``bus_master), \
+    .s_axil_awvalid(p``s_axil_awvalid), \
     .s_axil_awready(p``s_axil_awready), .s_axil_awaddr(p``s_axil_awaddr), \
     .s_axil_wvalid(p``s_axil_wvalid), .s_axil_wready(p``s_axil_wready), \
     .s_axil_wdata(p``s_axil_wdata), .s_axil_wstrb(p``s_axil_wstrb), \

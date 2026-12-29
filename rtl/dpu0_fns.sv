@@ -25,6 +25,7 @@ module dpu0_fns
     input  logic        clk,
     input  logic        rst_n,
     input  pcie_pkg::fns_t fn_active,
+    input  pcie_pkg::fns_t bus_master,
     `PCIE_BAR0,
     `PCIE_DMA,
     `PCIE_MSIX,
@@ -106,7 +107,8 @@ module dpu0_fns
       .DATA_W   (DATA_W)
   ) u_virtio (
       .*,
-      .fn_active(fn_active[NF-1:0])
+      .fn_active (fn_active[NF-1:0]),
+      .bus_master(bus_master[NF-1:0])
   );
 
   logic                net_chain, net_rs_valid, net_rs_end, net_r_op_valid, net_r_op_ready;
@@ -245,6 +247,6 @@ module dpu0_fns
   end
 
   logic unused;
-  assign unused = ^{fn_active, eth_rx_ready, cmd_result, up, rs_queue, ws_queue, ws_end, ws_err};
+  assign unused = ^{fn_active, bus_master, eth_rx_ready, cmd_result, up, rs_queue, ws_queue, ws_end, ws_err};
 
 endmodule
