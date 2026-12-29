@@ -1,8 +1,14 @@
 // A source's frames into the packet buffer (dpu0_esw): each into a slot, a
 // beat as the buffer's write port is granted, then on to be classified. It
 // takes a beat a cycle, and so a frame a cycle of a beat each, with a slot
-// at hand for the next and one more to spare. A frame longer than a slot is
-// dropped.
+// at hand for the next and one more to spare. Two frames may wait to be
+// classified, and two beats to be written, so that whether a beat is taken
+// does not hang, in its cycle, on whether one is. A frame longer than a slot
+// is dropped.
+//
+// So a frame may be classified before its last beats are written, but not read:
+// they wait for two grants at most, each of the N sources' turns, and the
+// classifier takes longer (dpu0_esw asserts it).
 //
 // A slot is the source's from its grant until its frame is classified,
 // whatever the source does: an abort, the source's reset, drops the frame
@@ -28,9 +34,12 @@ module dpu0_ingress
     input  logic             alloc_granted,
     input  logic [SLOT_W-1:0] alloc_slot,
 
+    // The next beat to write, until wr_granted; and its bank, one bit set.
     output logic             wr,
     input  logic             wr_granted,
     output logic [BUF_W-1:0] wr_addr,
+    output logic [BANKS-1:0] wr_bank,
+    output logic [511:0]     wr_data,
 
     // The frame to classify: where it is, its first beat, and whether it is
     // to be dropped, as in_drop said with its first beat.
@@ -40,8 +49,8 @@ module dpu0_ingress
     output logic             frame_drop,
     input  logic             classified,
 
-    // The slots it has: that of the frame to classify, that of the frame
-    // coming in or next, and the spare.
+    // The slots it has: those of the frame to classify and the one behind
+    // it, that of the frame coming in or next, and the spare.
     output logic [INGRESS_SLOTS-1:0]             holds,
     output logic [INGRESS_SLOTS-1:0][SLOT_W-1:0] slots,
 
@@ -61,24 +70,70 @@ module dpu0_ingress
   logic [BEAT_W:0]   beats_q;
   logic [LEN_W-1:0]  len_q, len;
   first_t            first_q, first;
-  desc_t             desc_q;
-  logic [511:0]      head_q;
-  logic              drop_q;
+
+  // A frame to classify, and the one behind it.
+  typedef struct packed {
+    desc_t        desc;
+    logic         drop;
+    logic [511:0] head;
+  } waiting_t;
+
+  waiting_t wait_q, behind_q, came;
+  logic     behind_valid_q;
+  // Its inverse, to say whether a beat is taken: the first drives those wide
+  // registers, too many pins for this to share, and synthesis would make one
+  // register of two that are the same.
+  logic     behind_room_q;
 
   // The rest of the frame coming in is dropped; and the source is in the
   // middle of a frame, after this cycle.
   logic skip_q, mid_q, mid;
-  logic full, take, done;
+  logic full, take, accept, done;
 
-  assign full     = beats_q == (BEAT_W + 1)'(SLOT_BEATS);
-  // A frame's last beat waits for the one before to be classified.
-  assign wr       = in_valid && slot_valid_q && !skip_q && !full && !abort &&
-                    (!in_last || !frame_q || classified);
-  assign wr_addr  = {slot_q, beats_q[BEAT_W-1:0]};
-  assign in_ready = skip_q || full || wr_granted;
+  // The beat to write next, and the one behind it.
+  typedef struct packed {
+    logic [BANKS-1:0] bank;
+    logic [BUF_W-1:0] addr;
+    logic [511:0]     data;
+  } write_t;
+
+  write_t           write_q, write_behind_q, beat;
+  logic             write_valid_q, write_room_q;
+  logic [BANKS-1:0] bank_q;  // of the beat coming in
+
+  assign beat    = '{bank: bank_q, addr: {slot_q, beats_q[BEAT_W-1:0]}, data: in_data};
+  assign wr      = write_valid_q;
+  assign wr_addr = write_q.addr;
+  assign wr_bank = write_q.bank;
+  assign wr_data = write_q.data;
+
+  always_ff @(posedge clk) begin
+    if (write_room_q) write_behind_q <= beat;
+    if (!write_valid_q || wr_granted) write_q <= write_room_q ? beat : write_behind_q;
+    if (!rst_n) begin
+      write_valid_q <= 1'b0;
+      write_room_q  <= 1'b1;
+    end else if (!write_valid_q || wr_granted) begin
+      write_valid_q <= !write_room_q || accept;
+      write_room_q  <= 1'b1;
+    end else if (accept) begin
+      write_room_q  <= 1'b0;
+    end
+  end
+
+  assign full     = beats_q[BEAT_W];
+  // A frame's last beat waits for a place behind the frame to classify.
+  assign accept   = in_valid && write_room_q && slot_valid_q && !skip_q && !full && !abort &&
+                    (!in_last || behind_room_q);
+  assign in_ready = skip_q || full || accept;
   assign take     = in_valid && in_ready;
-  assign done     = wr_granted && in_last;
+  assign done     = accept && in_last;
   assign mid      = !abort && (take ? !in_last : mid_q);
+
+  // The bank of a slot's first beat; each beat after is in the next.
+  function automatic logic [BANKS-1:0] first_bank(logic [SLOT_W-1:0] slot);
+    return BANKS'(1) << (int'(slot) % BANKS);
+  endfunction
 
   assign len = len_q + LEN_W'(in_bytes);
   always_comb begin
@@ -90,33 +145,40 @@ module dpu0_ingress
     end
   end
 
+  assign came = '{
+      desc: '{slot: slot_q, len: len, vport: first.vport},
+      drop: first.drop,
+      head: first.head
+  };
+
   assign alloc      = !spare_valid_q && rst_n;
   assign frame      = frame_q;
-  assign frame_desc = desc_q;
-  assign frame_head = head_q;
-  assign frame_drop = drop_q;
-  assign holds      = {spare_valid_q, slot_valid_q, frame_q};
-  assign slots      = {spare_q, slot_q, desc_q.slot};
+  assign frame_desc = wait_q.desc;
+  assign frame_head = wait_q.head;
+  assign frame_drop = wait_q.drop;
+  assign holds      = {spare_valid_q, slot_valid_q, behind_valid_q, frame_q};
+  assign slots      = {spare_q, slot_q, behind_q.desc.slot, wait_q.desc.slot};
   // There is always a slot to be granted, so it waits for none for long.
-  assign busy       = rst_n && (in_valid || frame_q || beats_q != '0 || skip_q && mid_q ||
+  assign busy       = rst_n && (in_valid || write_valid_q || frame_q || beats_q != '0 || skip_q && mid_q ||
                                 !slot_valid_q || !spare_valid_q);
 
   always_ff @(posedge clk) begin
     mid_q <= mid;
-    if (wr_granted) first_q <= first;
-    if (done) begin
-      desc_q <= '{slot: slot_q, len: len, vport: first.vport};
-      head_q <= first.head;
-      drop_q <= first.drop;
-    end
+    // Until the first beat is taken, whatever is there: not to wait on the
+    // grant.
+    first_q <= first;
+    if (!behind_valid_q) behind_q <= came;
+    if (!frame_q || classified) wait_q <= behind_valid_q ? behind_q : came;
 
     if (!rst_n) begin
-      slot_valid_q  <= 1'b0;
-      spare_valid_q <= 1'b0;
-      frame_q       <= 1'b0;
-      beats_q       <= '0;
-      len_q         <= '0;
-      skip_q        <= mid;
+      slot_valid_q   <= 1'b0;
+      spare_valid_q  <= 1'b0;
+      frame_q        <= 1'b0;
+      behind_valid_q <= 1'b0;
+      behind_room_q  <= 1'b1;
+      beats_q        <= '0;
+      len_q          <= '0;
+      skip_q         <= mid;
     end else begin
       // The next frame's slot, once this one's goes on with it, is the
       // spare, or the one granted now if there is none.
@@ -129,8 +191,18 @@ module dpu0_ingress
         spare_valid_q <= 1'b1;
       end
 
-      if (done) frame_q <= 1'b1;
-      else if (classified) frame_q <= 1'b0;
+      if (done || !slot_valid_q) bank_q <= first_bank(spare_valid_q ? spare_q : alloc_slot);
+      else if (abort || take && (in_last || full)) bank_q <= first_bank(slot_q);
+      else if (accept) bank_q <= bank_q << 1 | bank_q >> (BANKS - 1);
+
+      if (!frame_q || classified) begin
+        frame_q        <= behind_valid_q || done;
+        behind_valid_q <= 1'b0;
+        behind_room_q  <= 1'b1;
+      end else if (done) begin
+        behind_valid_q <= 1'b1;
+        behind_room_q  <= 1'b0;
+      end
 
       if (abort || take && in_last) begin
         beats_q <= '0;
@@ -140,7 +212,7 @@ module dpu0_ingress
         beats_q <= '0;
         len_q   <= '0;
         skip_q  <= 1'b1;
-      end else if (wr_granted) begin
+      end else if (accept) begin
         beats_q <= beats_q + 1'b1;
         len_q   <= len;
       end

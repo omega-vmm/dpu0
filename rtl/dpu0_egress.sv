@@ -39,16 +39,18 @@ module dpu0_egress
 
   logic            sending_q, out_v_q;
   desc_t           desc_q;
-  logic [BEAT_W:0] beats, next_q, sel_q;
+  // The frame's last beat, known as it is taken; the beat to read next,
+  // unless all are read; and whether that out is the last.
+  logic [BEAT_W-1:0] final_q, next_q;
+  logic              read_q, last_q;
 
-  assign beats     = (BEAT_W + 1)'((desc_q.len + LEN_W'(BEAT - 1)) >> $clog2(BEAT));
-  assign rd        = sending_q && next_q != beats;
-  assign rd_addr   = {desc_q.slot, next_q[BEAT_W-1:0]};
-  assign free      = rd && rd_granted && next_q == beats - 1'b1;
+  assign rd        = sending_q && !read_q;
+  assign rd_addr   = {desc_q.slot, next_q};
+  assign free      = rd && rd_granted && next_q == final_q;
   assign free_slot = desc_q.slot;
 
   assign out_valid = out_v_q;
-  assign out_last  = sel_q == beats - 1'b1;
+  assign out_last  = last_q;
   assign out_bytes = out_last && desc_q.len[5:0] != '0 ? 7'(desc_q.len[5:0]) : 7'(BEAT);
   assign out_data  = rd_data;
   assign out_vport = desc_q.vport;
@@ -76,7 +78,8 @@ module dpu0_egress
     end else begin
       out_v_q <= rd && rd_granted;
       if (rd && rd_granted) begin
-        sel_q  <= next_q;
+        last_q <= free;
+        read_q <= free;
         next_q <= next_q + 1'b1;
       end
       if (out_valid && out_last) sending_q <= 1'b0;
@@ -85,7 +88,9 @@ module dpu0_egress
           sending_q <= 1'b1;
           desc_q    <= q_desc[q];
           out_q     <= QW'(q);
+          final_q   <= BEAT_W'((q_desc[q].len - 1'b1) >> $clog2(BEAT));
           next_q    <= '0;
+          read_q    <= 1'b0;
         end
       end
     end

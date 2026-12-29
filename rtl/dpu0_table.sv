@@ -28,28 +28,31 @@ module dpu0_table
   action_t            act_q[ENTRIES];
 
   for (genvar l = 0; l < LOOKUPS; l++) begin : g_lookup
-    logic [ENTRIES-1:0] match_q, first;
-    logic [IDX_W-1:0]   index;
-    action_t            action;
+    logic [ENTRIES-1:0] match_q;
 
-    assign first = match_q & (~match_q + 1'b1);
+    // The lowest rule matched: a tree, as dpu0_slots's.
+    logic [2*ENTRIES-1:1]            any;
+    logic [2*ENTRIES-1:1][IDX_W-1:0] index;
+    action_t                         action[2*ENTRIES-1:1];
 
-    always_comb begin
-      index  = '0;
-      action = '0;
-      for (int e = 0; e < ENTRIES; e++) begin
-        index  |= {IDX_W{first[e]}} & IDX_W'(e);
-        action |= {$bits(action_t) {first[e]}} & act_q[e];
-      end
+    for (genvar e = 0; e < ENTRIES; e++) begin : g_leaf
+      assign any[ENTRIES+e]    = match_q[e];
+      assign index[ENTRIES+e]  = IDX_W'(e);
+      assign action[ENTRIES+e] = act_q[e];
+    end
+    for (genvar n = 1; n < ENTRIES; n++) begin : g_node
+      assign any[n]    = any[2*n] || any[2*n+1];
+      assign index[n]  = any[2*n] ? index[2*n] : index[2*n+1];
+      assign action[n] = any[2*n] ? action[2*n] : action[2*n+1];
     end
 
     always_ff @(posedge clk) begin
       for (int e = 0; e < ENTRIES; e++) begin
         match_q[e] <= valid_q[e] && ((key[l] ^ key_q[e]) & mask_q[e]) == '0;
       end
-      hit[l]        <= match_q != '0;
-      hit_index[l]  <= index;
-      hit_action[l] <= action;
+      hit[l]        <= any[1];
+      hit_index[l]  <= index[1];
+      hit_action[l] <= action[1];
     end
   end
 
