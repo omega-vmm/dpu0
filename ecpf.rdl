@@ -32,4 +32,8 @@ addrmap dpu0_ecpf_regs {
         field { sw = r; hw = w; } BYTES[15:0];
         field { sw = r; hw = w; } KEYSETS[31:16];
     } EXACT @ 0x5c;
+    reg {
+        desc = "The edits of a frame's headers, of which 0 is none.";
+        field { sw = r; hw = w; } EDITS[15:0];
+    } EDITS @ 0x60;
 };

@@ -14,6 +14,7 @@ package dpu0_pkg;
   localparam int RX_FRAMES = dpu0_params_pkg::RX_FRAMES;
   localparam int PARSE_ROWS  = dpu0_params_pkg::PARSE_ROWS;
   localparam int PARSE_STEPS = dpu0_params_pkg::PARSE_STEPS;
+  localparam int EDITS       = dpu0_params_pkg::EDITS;
 
   localparam logic [63:0] FEATURES = virtio_pkg::F_PLATFORM;
 
@@ -76,10 +77,13 @@ package dpu0_pkg;
   // The cycles each of the parser's steps takes (dpu0_parser).
   localparam int PARSE_CYCLES = 5;
 
+  // And the editor (dpu0_edit).
+  localparam int EDIT_STAGES = 10;
+
   // The most slots an ingress has at once (dpu0_ingress), and the
   // classifier's stages (dpu0_classify), a frame to each.
   localparam int INGRESS_SLOTS = 4;
-  localparam int CLASS_STAGES = 12 + PARSE_CYCLES * PARSE_STEPS;
+  localparam int CLASS_STAGES = 12 + PARSE_CYCLES * PARSE_STEPS + EDIT_STAGES;
 
   // A frame in the packet buffer: its slot and bytes, and the vport it came
   // in on or, a packet-out, is to go out of.
@@ -90,6 +94,45 @@ package dpu0_pkg;
   } desc_t;
 
   localparam int IDX_W   = $clog2(ENTRIES);
+
+  // Where a frame's headers start in its first beat, those that the parser's
+  // rows mark: layer 0 is always the frame's start.
+  localparam int LAYERS = 4;
+
+  typedef struct packed {
+    logic       valid;
+    logic [5:0] at;
+  } layer_t;
+
+  typedef layer_t [LAYERS-1:0] layers_t;
+
+  // An edit (dpu0_edit): writes, each of `len` bytes from byte `dst` of the
+  // header that is layer `layer`, which it does without if a frame has none.
+  // They are the edit's data from byte `src`, or, with copy, the frame's as it
+  // came, from byte `src` of layer `from`; and with add, they are added, each
+  // to the byte there. With sum, that layer's IPv4 checksum is made up for
+  // the writes to it, which starts at an even byte.
+  localparam int EDIT_W   = $clog2(EDITS);
+  localparam int EDIT_OPS = 4;
+  localparam int EDIT_LEN = 24;
+
+  typedef struct packed {
+    logic       valid;
+    logic       copy;
+    logic       add;
+    logic [1:0] layer;
+    logic [5:0] dst;
+    logic [5:0] len;
+    logic [1:0] from;
+    logic [5:0] src;
+  } write_op_t;
+
+  typedef struct packed {
+    logic                      sum;
+    logic [1:0]                sum_layer;
+    write_op_t [EDIT_OPS-1:0]  ops;
+    logic [EDIT_LEN-1:0][7:0]  data;
+  } edit_t;
 
   // The exact table (dpu0_exact): the entries it holds, EXACT_WAYS to a set,
   // and what is looked up in it: the number of a table in it, a connection's
@@ -105,9 +148,11 @@ package dpu0_pkg;
 
   // An entry's result: to forward to vports `data`, or none, to drop; or, with
   // on, to look the frame up again in its rule's chain with `data` its state.
+  // One forwarded is edited by `edit`, unless that is 0.
   typedef struct packed {
-    logic       on;
-    logic [7:0] data;
+    logic              on;
+    logic [7:0]        data;
+    logic [EDIT_W-1:0] edit;
   } result_t;
 
   // A keyset (dpu0_keysets): for each byte of a value, the key's that it is,
@@ -127,7 +172,8 @@ package dpu0_pkg;
   // table `number` of it by keyset `keyset`, and by the result there, or
   // without one with state zero, up again in chain `chain`. With ct too, it is
   // for its connection, and goes to the CPU port without one. Else the action
-  // is to forward to vports, bit v vport v's, or none, to drop.
+  // is to forward to vports, bit v vport v's, or none, to drop, edited as an
+  // entry's is.
   typedef struct packed {
     logic                exact;
     logic                ct;
@@ -135,6 +181,7 @@ package dpu0_pkg;
     logic [7:0]          chain;
     logic [15:0]         number;
     logic [7:0]          vports;
+    logic [EDIT_W-1:0]   edit;
   } action_t;
 
   // A row of the parser's program (dpu0_parser). It is taken in state
@@ -142,7 +189,8 @@ package dpu0_pkg;
   // sel, chosen by the row before, are `value` where `mask` is set. It copies
   // fields to the key, each `len` bytes of the header from `src` to the
   // key's from `dst`, none if zero; sets the key's flags, bytes KEY_FLAGS and
-  // KEY_FLAGS2; and marks the frame, with slow, as one conntrack must see.
+  // KEY_FLAGS2; marks the frame, with slow, as one conntrack must see; and
+  // has the header be layer `mark`, unless that is 0.
   // Then it is done, or goes `advance` bytes on, and with ihl four times the
   // low half of the header's first byte more, to state `next`, whose rows
   // match bytes `sel`.
@@ -173,6 +221,7 @@ package dpu0_pkg;
     logic                      done;
     logic                      slow;
     logic                      ihl;
+    logic [1:0]                mark;
     logic [3:0]                next;
     logic [5:0]                advance;
     sel_t                      sel;
@@ -183,7 +232,7 @@ package dpu0_pkg;
   // A command of the eSwitch manager's controlq (dpu0_ctrl), held until its
   // result, to entry `entry` of the flow table or, with exact, the exact
   // table or, with parser, of the parser's program or, with keyset too, of its
-  // keysets. OP_SET puts a rule, key, mask and action, in its entry, or a
+  // keysets, or with edit too, of the edits. OP_SET puts a rule, key, mask and action, in its entry, or a
   // match and its result where it has a place, and clears its counters;
   // OP_DEL takes the entry's out; and OP_READ reads its counters. The
   // program's OP_SET and OP_DEL are of that not in use, and OP_COMMIT, with
@@ -195,6 +244,7 @@ package dpu0_pkg;
     logic             exact;
     logic             parser;
     logic             keyset;
+    logic             edit;
     op_t              op;
     logic [15:0]      entry;
     logic [KEY_W-1:0] key;
@@ -203,6 +253,7 @@ package dpu0_pkg;
     exact_t           match;
     result_t          result;
     keyset_t          picks;
+    edit_t            edits;
     row_t             row;
     sel_t             sel;
   } cmd_t;

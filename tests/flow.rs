@@ -20,6 +20,7 @@ const CLASS_TABLE: u8 = 0;
 const CLASS_EXACT: u8 = 1;
 const CLASS_PARSER: u8 = 2;
 const CLASS_KEYSET: u8 = 3;
+const CLASS_EDIT: u8 = 4;
 const SET: u8 = 0;
 const DEL: u8 = 1;
 const READ: u8 = 2;
@@ -998,6 +999,7 @@ struct Row {
     value: [u8; 4],
     mask: [u8; 4],
     need: u8,
+    mark: u8,
     key_flags: [u8; 2],
     sel: [u8; 4],
     /// Each from the header's byte, to the key's, and its length.
@@ -1010,7 +1012,7 @@ impl Row {
         cmd.extend([self.flags, self.state, self.next, self.advance]);
         cmd.extend(self.value);
         cmd.extend(self.mask);
-        cmd.extend([self.need, 0]);
+        cmd.extend([self.need, self.mark]);
         cmd.extend(self.key_flags);
         cmd.extend(self.sel);
         cmd.extend(self.fields.iter().flat_map(|&(src, dst, len)| [src, dst, len]));
@@ -1033,6 +1035,7 @@ const VLAN_PROGRAM: [Row; 4] = {
         value: [0; 4],
         mask: [0; 4],
         need: 0,
+        mark: 0,
         key_flags: [0; 2],
         sel: [0; 4],
         fields: [(0, 0, 0); 4],
@@ -1374,6 +1377,10 @@ const P4_SWITCH: P4 = P4 {
     image: include_bytes!("../p4/switch.p4b"),
     key: include_str!("../p4/switch.key"),
 };
+const P4_ROUTER: P4 = P4 {
+    image: include_bytes!("../p4/router.p4b"),
+    key: include_str!("../p4/router.key"),
+};
 const P4_IPV6: P4 = P4 {
     image: include_bytes!("../p4/ipv6.p4b"),
     key: include_str!("../p4/ipv6.key"),
@@ -1407,13 +1414,19 @@ impl P4 {
         }
         esw.commit(self.image[12..16].try_into().unwrap());
         // Its own rules, after every other.
-        let rules = rules.chunks(4 + 2 * key).rev();
+        let rules = rules.chunks(48 + 2 * key).rev();
         assert_eq!(rules.len(), usize::from(self.u16(50)));
         for (i, r) in (1..).zip(rules) {
             let mut rule = Rule { action: r[0], chain: r[1], ..Rule::default() };
             rule.vports = u16::from_le_bytes([r[2], r[3]]);
-            rule.key[..key].copy_from_slice(&r[4..4 + key]);
-            rule.mask[..key].copy_from_slice(&r[4 + key..]);
+            if r[4..48] != [0; 44] {
+                let edit = params::EDITS as u16 - i;
+                let cmd = [&head(CLASS_EDIT, SET, edit), &r[4..48]].concat();
+                assert_eq!(esw.command(&cmd, 1), [OK], "its edit");
+                rule = rule.edited(edit);
+            }
+            rule.key[..key].copy_from_slice(&r[48..48 + key]);
+            rule.mask[..key].copy_from_slice(&r[48 + key..]);
             esw.install(params::ENTRIES as u16 - i, &rule);
         }
     }
@@ -1634,6 +1647,284 @@ fn a_commit_amid_frames_swaps_the_keysets_with_the_parser() {
     assert!(both > 2, "{both} commits came amid the frames");
 }
 
+/// A write of an edit's, as `dpu0_ctrl` lays it out.
+#[derive(Clone, Copy, Debug, Default)]
+struct Op {
+    copy: bool,
+    add: bool,
+    layer: u8,
+    dst: u8,
+    len: u8,
+    from: u8,
+    src: u8,
+}
+
+const EDIT_LEN: usize = 24;
+/// The layers that the parser's program from reset has.
+const L3: u8 = 1;
+const L4: u8 = 2;
+
+/// An edit: its writes, their data, and the layer whose checksum it makes up.
+#[derive(Clone, Debug, Default)]
+struct Edit {
+    sum: Option<u8>,
+    ops: [Op; 4],
+    data: [u8; EDIT_LEN],
+}
+
+impl Edit {
+    fn set(&self, index: u16) -> Vec<u8> {
+        let mut cmd = head(CLASS_EDIT, SET, index);
+        cmd.extend([u8::from(self.sum.is_some()), self.sum.unwrap_or(0), 0, 0]);
+        for o in self.ops {
+            let how = u8::from(o.copy) | u8::from(o.add) << 1 | o.layer << 4 | o.from << 6;
+            cmd.extend([how, o.dst, o.len, o.src]);
+        }
+        cmd.extend(self.data);
+        cmd
+    }
+
+    /// `f` as edited, whose headers start at `layers`.
+    fn of(&self, f: &[u8], layers: [Option<usize>; 4]) -> Vec<u8> {
+        let mut was = f.to_vec();
+        was.resize(f.len().max(64), 0);
+        let mut out = was.clone();
+        // The 16-bit words that have writes to the checksum's layer.
+        let mut summed = [false; 32];
+        for o in self.ops {
+            let (Some(at), Some(from)) = (
+                layers[usize::from(o.layer)],
+                if o.copy { layers[usize::from(o.from)] } else { Some(0) },
+            ) else {
+                continue;
+            };
+            for i in 0..usize::from(o.len) {
+                let (to, src) = (at + usize::from(o.dst) + i, from + usize::from(o.src) + i);
+                if to >= 64 {
+                    continue;
+                }
+                let v = if o.copy { was[src % 64] } else { self.data[src] };
+                out[to] = if o.add { was[to].wrapping_add(v) } else { v };
+                summed[to / 2] |= self.sum == Some(o.layer);
+            }
+        }
+        if let Some(at) = self.sum.and_then(|l| layers[usize::from(l)]) {
+            let word = |f: &[u8], i: usize| u16::from_be_bytes([f[i], f[i + 1]]);
+            let mut sum = u32::from(!word(&was, at + 10));
+            for w in (0..32).filter(|&w| summed[w]) {
+                sum += u32::from(word(&out, 2 * w)) + u32::from(!word(&was, 2 * w));
+            }
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            out[at + 10..at + 12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        }
+        out.truncate(f.len());
+        out
+    }
+}
+
+/// `f`, IPv4 at byte 14, with its header's checksum right.
+fn summed(mut f: Vec<u8>) -> Vec<u8> {
+    f[24..26].fill(0);
+    let end = 14 + 4 * usize::from(f[14] & 0xf);
+    let mut sum: u32 = f[14..end]
+        .chunks(2)
+        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    f[24..26].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    f
+}
+
+impl Rule {
+    /// Forwards edited by `edit`: over `vports`' high half, and the chain.
+    fn edited(mut self, edit: u16) -> Self {
+        let [lo, hi] = edit.to_le_bytes();
+        self.chain = lo;
+        self.vports |= u16::from(hi) << 8;
+        self
+    }
+}
+
+/// A router's hop: the MAC addresses, and a TTL less one, its checksum with
+/// it; by a rule and by an entry, and to every vport alike.
+#[test]
+fn an_edit_routes_a_frame() {
+    let mut esw = Esw::new();
+    assert_eq!(u64::from(esw.reg(EDITS)), params::EDITS);
+    let last = params::EDITS as u16 - 1;
+    let mut hop = Edit { sum: Some(L3), ..Edit::default() };
+    hop.data[..6].copy_from_slice(&B);
+    hop.data[6..12].copy_from_slice(&A);
+    hop.data[12] = 0xff;
+    hop.ops[0] = Op { len: 12, ..Op::default() };
+    hop.ops[1] = Op { add: true, layer: L3, dst: 8, len: 1, src: 12, ..Op::default() };
+    assert_eq!(esw.command(&hop.set(last), 1), [OK]);
+    esw.install(0, &Rule::default().ingress(1).dst_port(53).forward_each(&[0, 2]).edited(last));
+    esw.install(1, &Rule::default().ingress(1).dst_port(54).exact(1, 5, 9));
+    let mut by_entry = entry(5, &[], ACTION_FORWARD, 1);
+    by_entry[2..4].copy_from_slice(&last.to_le_bytes());
+    assert_eq!(esw.command(&by_entry, 3)[2..], [OK]);
+
+    let routed = |f: &[u8]| {
+        let mut out = f.to_vec();
+        out[..6].copy_from_slice(&B);
+        out[6..12].copy_from_slice(&A);
+        out[22] -= 1;
+        summed(out)
+    };
+    let mut f = summed(udp([10, 0, 0, 1], 53));
+    f.extend([9; 200]);
+    assert_eq!(esw.host[0].send(&f), [routed(&f)], "by a rule");
+    assert_eq!(esw.host[1].recv(), Some(routed(&f)), "and its copy");
+    let f = summed(udp([10, 0, 0, 1], 54));
+    assert_eq!(esw.host[0].send(&f), [routed(&f)], "by an entry");
+    let f = summed(udp([10, 0, 0, 1], 55));
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.packet_in(), Some((1, f)), "a miss, as it came");
+
+    assert_eq!(esw.command(&head(CLASS_EDIT, DEL, last), 1), [OK]);
+    let f = summed(udp([10, 0, 0, 1], 54));
+    assert_eq!(esw.host[0].send(&f), [f], "by no edit, once it is deleted");
+}
+
+/// Random edits, each of frames of its own, one after another.
+#[test]
+fn random_edits_write_what_they_say() {
+    const EDITS: usize = 40;
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |n: usize| {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+    };
+    for round in 0..8 {
+        let mut esw = Esw::new();
+        esw.install(0, &Rule::default().ingress(1).in_chain(0).exact(1, 1, 1));
+        let last = (KEY_DST_MAC + 5) as u8;
+        // By the last byte of the destination's address, the edit.
+        assert_eq!(esw.command(&keyset(1, &[(last, 0xff)]), 1), [OK]);
+        let edits: Vec<_> = (1..=EDITS)
+            .map(|i| {
+                let mut e = Edit { sum: [None, Some(L3)][below(2)], ..Edit::default() };
+                e.data.fill_with(|| below(256) as u8);
+                let mut taken = [false; 64 * 4];
+                for o in &mut e.ops[..below(5)] {
+                    let copy = below(3) == 0;
+                    let len = 1 + below(if copy { 16 } else { EDIT_LEN });
+                    *o = Op {
+                        copy,
+                        add: below(3) == 0,
+                        layer: below(4) as u8,
+                        dst: below(20) as u8,
+                        len: len as u8,
+                        from: below(3) as u8,
+                        src: below(if copy { 20 } else { EDIT_LEN - len + 1 }) as u8,
+                    };
+                    // Of no byte twice, wherever the layers are, nor of the
+                    // checksum that is made up.
+                    let mut bytes: Vec<usize> = Vec::new();
+                    for start in match o.layer { 0 => vec![0], L3 => vec![14], L4 => vec![34, 38], _ => vec![] } {
+                        bytes.extend((0..len).map(|b| start + usize::from(o.dst) + b));
+                    }
+                    if bytes.iter().any(|&b| taken[b] || e.sum.is_some() && (24..26).contains(&b)) {
+                        o.len = 0;
+                    } else {
+                        bytes.iter().for_each(|&b| taken[b] = true);
+                    }
+                }
+                assert_eq!(esw.command(&e.set(i as u16), 1), [OK], "{e:?}");
+                e
+            })
+            .collect();
+        esw.write_program(&LAYERS_PROGRAM);
+        esw.commit([12, 13, 0, 0]);
+        for i in 1..=EDITS {
+            let mut cmd = entry(1, &[i as u8], ACTION_FORWARD, 1);
+            cmd[2] = i as u8;
+            assert_eq!(esw.command(&cmd, 3)[2..], [OK]);
+        }
+        let (mut frames, mut want) = (Vec::new(), Vec::new());
+        for _ in 0..120 {
+            let i = 1 + below(EDITS);
+            let options = below(2);
+            let (mut f, layers) = match below(3) {
+                0 => (frame(A, 0x88b5, &[below(256) as u8; 46]), [Some(0), None, None, None]),
+                _ => (
+                    udp_with([10, 0, below(256) as u8, 1], below(65536) as u16, options, 0),
+                    [Some(0), Some(14), Some(34 + 4 * options), None],
+                ),
+            };
+            f[5] = i as u8;
+            f.extend((0..below(150)).map(|b| b as u8));
+            want.push(edits[i - 1].of(&f, layers));
+            frames.push(f);
+        }
+        common::add_frames(&mut esw.host[0], &[], &frames);
+        let go = common::doorbell(&mut esw.host[0], TXQ);
+        esw.host[0].d.dev.rc().queue(&go);
+        esw.host[0].d.dev.rc().run();
+        let sent = esw.host[0].d.dev.sent();
+        assert_eq!(sent.len(), want.len(), "round {round}");
+        for (i, (got, want)) in sent.iter().zip(&want).enumerate() {
+            let e = &edits[usize::from(frames[i][5]) - 1];
+            assert_eq!(got, want, "round {round}, frame {i}, {:?}, {e:?}", frames[i]);
+        }
+    }
+}
+
+/// IPv4 and its UDP, options and all, each marked as a layer, or neither.
+const LAYERS_PROGRAM: [Row; 4] = {
+    const NONE: Row = VLAN_PROGRAM[0];
+    const F: u8 = 0xff;
+    [
+        Row {
+            value: [0x08, 0, 0, 0],
+            need: 14,
+            key_flags: [0, 0],
+            sel: [9, 0, 0, 0],
+            mask: [F, F, 0, 0],
+            ..NONE
+        },
+        Row { flags: ROW_DONE, value: [0; 4], mask: [0; 4], need: 14, key_flags: [0; 2], ..NONE },
+        Row { state: 1, mark: L3, next: 2, ..VLAN_PROGRAM[2] },
+        Row { state: 2, mark: L4, ..VLAN_PROGRAM[3] },
+    ]
+};
+
+#[test]
+fn an_edit_past_the_frame_or_its_data_is_refused() {
+    let mut esw = Esw::new();
+    let with = |op| Edit { ops: [op, Op::default(), Op::default(), Op::default()], ..Edit::default() };
+    let good = with(Op { len: 24, dst: 40, ..Op::default() });
+    let past = params::EDITS as u16;
+    let mut to_past = entry(1, &[], ACTION_FORWARD, 1);
+    to_past[2..4].copy_from_slice(&past.to_le_bytes());
+    let mut dropped = entry(1, &[], ACTION_DROP, 0);
+    dropped[2] = 1;
+    for (cmd, why) in [
+        (good.set(0), "edit 0"),
+        (good.set(past), "one past the last"),
+        (good.set(1)[..47].to_vec(), "one cut short"),
+        (with(Op { len: 24, dst: 41, ..Op::default() }).set(1), "past the beat"),
+        (with(Op { len: 24, src: 1, ..Op::default() }).set(1), "past its data"),
+        (with(Op { len: 8, copy: true, src: 57, ..Op::default() }).set(1), "a copy from past it"),
+        (Edit { sum: Some(4), ..Edit::default() }.set(1), "a layer past the last"),
+        (head(CLASS_EDIT, READ, 1), "a read"),
+        (head(CLASS_EDIT, DEL, 0), "edit 0 deleted"),
+        (Rule::default().forward(0).edited(past).set(0), "a rule by one past the last"),
+        (to_past, "an entry by one past the last"),
+        (dropped, "an entry that drops by one"),
+    ] {
+        assert_eq!(esw.command(&cmd, COUNTERS_LEN + 1), [ERR], "{why}");
+    }
+    assert_eq!(esw.command(&good.set(1), 1), [OK]);
+}
+
 /// All three of `p4/switch.p4`'s tables: its access list, by default on to its
 /// MAC addresses, number 1 in the exact table, and its groups, in chain 2.
 #[test]
@@ -1674,4 +1965,75 @@ fn a_p4_program_switches_by_its_tables() {
     let f = to(3, [10, 0, 0, 1]);
     assert!(esw.host[0].send(&f).is_empty());
     assert_eq!(esw.packet_in(), Some((1, f)), "a MAC address not there");
+}
+
+/// `p4/router.p4`: a neighbour, by the exact table, and a route, by the flow
+/// table after it, each with an edit of its own, as `p4/dpu0-p4ctl` has them.
+#[test]
+fn a_p4_program_routes() {
+    let mut esw = Esw::new();
+    P4_ROUTER.load(&mut esw);
+    let hop = |to: [u8; 6]| {
+        let mut e = Edit { sum: Some(1), ..Edit::default() };
+        e.data[..6].copy_from_slice(&to);
+        e.data[6..12].copy_from_slice(&A);
+        e.data[12] = 0xff;
+        e.ops[0] = Op { len: 12, ..Op::default() };
+        e.ops[1] = Op { add: true, layer: 1, dst: 8, len: 1, src: 12, ..Op::default() };
+        e
+    };
+    let far = [2, 0, 0, 0, 0, 0xfa];
+    assert_eq!(esw.command(&hop(B).set(1), 1), [OK]);
+    assert_eq!(esw.command(&hop(far).set(2), 1), [OK]);
+    // The keyset has the key's bytes in order: isValid(), then the address.
+    let valid = P4_ROUTER.field(Rule::default(), "ipv4.isValid()", &[1]);
+    let flag = *valid.key.iter().find(|&&b| b != 0).unwrap();
+    let at = |name: &str| {
+        let r = P4_ROUTER.field(Rule::default(), name, &[0xff; 4]);
+        r.mask.iter().position(|&m| m != 0).unwrap()
+    };
+    let value = if at("ipv4.isValid()") < at("ipv4.dst") {
+        [flag, 10, 0, 0, 1]
+    } else {
+        [10, 0, 0, 1, flag]
+    };
+    let mut near = entry(1, &value, ACTION_FORWARD, 1);
+    near[2] = 1;
+    assert_eq!(esw.command(&near, 3)[2..], [OK]);
+    let mut route = P4_ROUTER.field(valid.in_chain(2), "ipv4.dst", &[0; 4]);
+    // Of 10.1.0.0/16.
+    let dst = at("ipv4.dst");
+    route.key[dst..dst + 4].copy_from_slice(&[10, 1, 0, 0]);
+    route.mask[dst..dst + 4].copy_from_slice(&[0xff, 0xff, 0, 0]);
+    esw.install(1, &route.forward(2).edited(2));
+    let ttl = P4_ROUTER.field(Rule::default().in_chain(0), "ipv4.ttl", &[1]);
+    // To the slow path: a lookup of nothing, and then in a chain of none.
+    esw.install(0, &ttl.exact(0, 0xffff, 0xff));
+
+    let routed = |f: &[u8], to: [u8; 6]| {
+        let mut out = f.to_vec();
+        out[..6].copy_from_slice(&to);
+        out[6..12].copy_from_slice(&A);
+        out[22] -= 1;
+        summed(out)
+    };
+    for options in [0, 3] {
+        let f = summed(udp_with([10, 0, 0, 1], 53, options, 0));
+        assert_eq!(esw.host[0].send(&f), [routed(&f, B)], "to a neighbour");
+        let f = summed(udp_with([10, 1, 2, 3], 53, options, 0));
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.host[1].recv(), Some(routed(&f, far)), "by a route");
+        esw.host[1].post(1);
+    }
+    let mut last = udp([10, 0, 0, 1], 53);
+    last[22] = 1;
+    for (f, why) in [
+        (summed(last), "a TTL that runs out"),
+        (summed(udp([10, 2, 0, 1], 53)), "no route"),
+        (frame(B, 0x86dd, &[0; 50]), "no IPv4"),
+    ] {
+        esw.ecpf.post(1);
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.packet_in(), Some((1, f)), "{why}");
+    }
 }

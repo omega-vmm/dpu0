@@ -49,10 +49,64 @@ static int dpu_program_empty(struct dpu *dpu)
 			return err;
 		dpu->conns[i].used = false;
 	}
+	for (i = 0; i < dpu->nedits; i++)
+		dpu->edits[i].refs = 0;
 	return 0;
 }
 
-/* The rule of a command's first four bytes after its entry's number. */
+/* The number of the edit `data`, for one more entry, or 0 if it is none:
+ * that of another entry's which is the same, or a free one that it is written
+ * to. No frame has a free one: those that did, of an entry gone since, came
+ * before the command that took that out.
+ */
+static int dpu_edit_get(struct dpu *dpu, const u8 *data)
+{
+	u16 i, spare = 0;
+	int err;
+
+	if (!memchr_inv(data, 0, DPU_EDIT_LEN))
+		return 0;
+	for (i = 1; i < dpu->nedits; i++) {
+		struct dpu_edit *e = &dpu->edits[i];
+
+		if (e->refs && !memcmp(e->data, data, DPU_EDIT_LEN)) {
+			e->refs++;
+			return i;
+		}
+		if (!e->refs && !spare)
+			spare = i;
+	}
+	if (!spare)
+		return -ENOSPC;
+	memcpy((u8 *)dpu_cmd(dpu, DPU_CLASS_EDIT, DPU_SET, spare) + DPU_CMD_HEAD,
+	       data, DPU_EDIT_LEN);
+	err = dpu_ctrl(dpu, DPU_CMD_HEAD + DPU_EDIT_LEN, 0);
+	if (err)
+		return err;
+	memcpy(dpu->edits[spare].data, data, DPU_EDIT_LEN);
+	dpu->edits[spare].refs = 1;
+	return spare;
+}
+
+static void dpu_edit_put(struct dpu *dpu, u16 edit)
+{
+	if (edit)
+		dpu->edits[edit].refs--;
+}
+
+/* Whether a command's first four bytes after its entry's number, and an edit,
+ * go together: that is ACTION_FORWARD's alone, and the driver's to number.
+ */
+static bool dpu_edit_ok(const u8 *head, const u8 *edit, bool exact)
+{
+	if (head[0] != DPU_ACTION_FORWARD)
+		return !memchr_inv(edit, 0, DPU_EDIT_LEN);
+	return exact || (!head[1] && !head[3]);
+}
+
+/* The rule of a command's first four bytes after its entry's number, but for
+ * its edit.
+ */
 static struct dpu_rule dpu_rule_of(const u8 *head, unsigned long cookie,
 				   u32 prio)
 {
@@ -64,6 +118,15 @@ static struct dpu_rule dpu_rule_of(const u8 *head, unsigned long cookie,
 		.chain = head[1],
 		.vports = get_unaligned_le16(head + 2),
 	};
+}
+
+static void dpu_rule_edit(struct dpu_rule *r, u16 edit)
+{
+	r->edit = edit;
+	if (r->action != DPU_ACTION_FORWARD)
+		return;
+	r->chain = edit & 0xff;
+	r->vports = (r->vports & 0xff) | (edit & 0xff00);
 }
 
 /* The parser's rows and the keysets not in use are written, and then put in
@@ -109,16 +172,25 @@ static int dpu_program_write(struct dpu *dpu, const struct dpu_program *p,
 
 	for (i = 0; i < le16_to_cpu(p->nrules); i++) {
 		struct dpu_rule r = dpu_rule_of(data, 0, U32_MAX);
-		int index = dpu_rule_place(dpu, U32_MAX);
+		int index = dpu_rule_place(dpu, U32_MAX), edit;
 
 		if (index < 0)
 			return index;
-		memcpy(r.key, data + 4, key);
-		memcpy(r.mask, data + 4 + key, key);
-		data += 4 + 2 * key;
+		if (!dpu_edit_ok(data, data + 4, false))
+			return -EINVAL;
+		edit = dpu_edit_get(dpu, data + 4);
+		if (edit < 0)
+			return edit;
+		dpu_rule_edit(&r, edit);
+		data += 4 + DPU_EDIT_LEN;
+		memcpy(r.key, data, key);
+		memcpy(r.mask, data + key, key);
+		data += 2 * key;
 		err = dpu_table_write(dpu, index, &r);
-		if (err)
+		if (err) {
+			dpu_edit_put(dpu, edit);
 			return err;
+		}
 		dpu->rules[index] = r;
 	}
 	return 0;
@@ -144,7 +216,8 @@ int dpu_flash_update(struct devlink *devlink,
 	    len != sizeof(*p) + (size_t)le16_to_cpu(p->nrows) * DPU_ROW_LEN +
 		   2 * (size_t)le16_to_cpu(p->exact_len) * (keysets - 1) +
 		   le16_to_cpu(p->nrules) *
-			   (4 + 2 * (size_t)le16_to_cpu(p->key_len)) ||
+			   (4 + DPU_EDIT_LEN +
+			    2 * (size_t)le16_to_cpu(p->key_len)) ||
 	    !p->name[0] || p->name[DPU_NAME_LEN - 1]) {
 		NL_SET_ERR_MSG_MOD(extack, "not a program of dpu0-p4c's");
 		return -EINVAL;
@@ -194,11 +267,11 @@ static int dpu_p4_rule_set(struct dpu *dpu, const struct dpu_p4_write *w)
 	struct dpu_rule r = dpu_rule_of(w->head, le64_to_cpu(w->cookie),
 					le32_to_cpu(w->prio));
 	struct dpu_rule *old;
+	int err, edit;
 	u16 index;
-	int err;
 
 	/* After the program's own there is none. */
-	if (r.prio == U32_MAX)
+	if (r.prio == U32_MAX || !dpu_edit_ok(w->head, w->edit, false))
 		return -EINVAL;
 	memcpy(r.key, w->key, sizeof(r.key));
 	memcpy(r.mask, w->mask, sizeof(r.mask));
@@ -211,35 +284,59 @@ static int dpu_p4_rule_set(struct dpu *dpu, const struct dpu_p4_write *w)
 			return err;
 		index = err;
 	}
+	edit = dpu_edit_get(dpu, w->edit);
+	if (edit < 0)
+		return edit;
+	dpu_rule_edit(&r, edit);
 	err = dpu_table_write(dpu, index, &r);
-	if (!err)
-		dpu->rules[index] = r;
-	return err;
+	if (err) {
+		dpu_edit_put(dpu, edit);
+		return err;
+	}
+	if (old)
+		dpu_edit_put(dpu, dpu->rules[index].edit);
+	dpu->rules[index] = r;
+	return 0;
 }
 
 static int dpu_p4_exact_set(struct dpu *dpu, const struct dpu_p4_write *w)
 {
-	struct dpu_cmd *c = dpu_cmd(dpu, DPU_CLASS_EXACT, DPU_SET, 0);
 	unsigned long cookie = le64_to_cpu(w->cookie);
+	struct dpu_cmd *c;
 	u16 index, old;
-	int err;
+	int err, edit;
 
+	if (!dpu_edit_ok(w->head, w->edit, true))
+		return -EINVAL;
+	edit = dpu_edit_get(dpu, w->edit);
+	if (edit < 0)
+		return edit;
+	c = dpu_cmd(dpu, DPU_CLASS_EXACT, DPU_SET, edit);
 	memcpy((u8 *)c + DPU_CMD_HEAD, w->head, sizeof(w->head));
 	memcpy(c->match, w->key, dpu->exact_len);
 	err = dpu_ctrl(dpu, DPU_CMD_MATCH + dpu->exact_len,
 		       sizeof(dpu->ctrl_buf->entry));
 	/* Refused: its set of the table is full, if the entry is one at all. */
-	if (err)
+	if (err) {
+		dpu_edit_put(dpu, edit);
 		return err == -EIO && !dpu->ctrl_broken ? -ENOSPC : err;
+	}
 	index = le16_to_cpu(dpu->ctrl_buf->entry);
 	if (index >= dpu->nconns)
 		return -EIO;
 	/* A cookie of another value's before has that no more. */
 	if (dpu_conn_find(dpu, cookie, &old) && old != index) {
 		dpu_clear(dpu, DPU_CLASS_EXACT, old);
+		dpu_edit_put(dpu, dpu->conns[old].edit);
 		dpu->conns[old].used = false;
 	}
-	dpu->conns[index] = (struct dpu_conn){ .used = true, .cookie = cookie };
+	if (dpu->conns[index].used)
+		dpu_edit_put(dpu, dpu->conns[index].edit);
+	dpu->conns[index] = (struct dpu_conn){
+		.used = true,
+		.cookie = cookie,
+		.edit = edit,
+	};
 	return 0;
 }
 
@@ -255,14 +352,18 @@ static int dpu_p4_del(struct dpu *dpu, const struct dpu_p4_write *w)
 		c = dpu_conn_find(dpu, cookie, &index);
 		if (c)
 			err = dpu_clear(dpu, DPU_CLASS_EXACT, index);
-		if (!err)
+		if (!err) {
 			c->used = false;
+			dpu_edit_put(dpu, c->edit);
+		}
 	} else {
 		r = dpu_rule_find(dpu, cookie, &index);
 		if (r)
 			err = dpu_clear(dpu, DPU_CLASS_TABLE, index);
-		if (!err)
+		if (!err) {
 			r->used = false;
+			dpu_edit_put(dpu, r->edit);
+		}
 	}
 	return err;
 }

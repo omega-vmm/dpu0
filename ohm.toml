@@ -33,6 +33,8 @@ KEY_BYTES = 32
 # The exact table's match: a value's bytes, picked from the key, 13 or more. A
 # connection's are 13; a flow's over IPv6 are 37.
 EXACT_BYTES = 16
+# The edits that what forwards a frame can have done to its headers.
+EDITS = 64
 # The parser's program: its rows, and the headers deep it goes.
 PARSE_ROWS = 32
 PARSE_STEPS = 4
@@ -53,6 +55,7 @@ TX_BEATS = 1024
 RX_FRAMES = 4
 KEY_BYTES = 64
 EXACT_BYTES = 40
+EDITS = 1024
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [chip.pcie]
@@ -90,6 +93,11 @@ links = { ecpf = "dpu0-e2e ecpf" }
 [check.p4]
 run = "dpu0-e2e p4-host"
 links = { ecpf = "dpu0-e2e p4-ecpf" }
+
+# And by one that rewrites headers, p4/router.p4.
+[check.route]
+run = "dpu0-e2e route-host"
+links = { ecpf = "dpu0-e2e route-ecpf" }
 
 # The P4 programs and their tool, for the DPU's side of the checks.
 [guest]

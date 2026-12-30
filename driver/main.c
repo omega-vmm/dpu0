@@ -127,6 +127,7 @@ static void dpu_teardown(struct dpu *dpu)
 			free_netdev(dpu->ports[v]->ndev);
 	kfree(dpu->ports);
 	pci_free_irq_vectors(pdev);
+	kfree(dpu->edits);
 	kfree(dpu->conns);
 	kfree(dpu->rules);
 	if (dpu->regs)
@@ -259,10 +260,13 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dpu->nconns = FIELD_GET(DPU0_ECPF_REGS__CONNS__CONNS_bm,
 				ioread32(dpu->regs + REG(CONNS)));
 	dpu->conns = kcalloc(dpu->nconns, sizeof(*dpu->conns), GFP_KERNEL);
+	dpu->nedits = FIELD_GET(DPU0_ECPF_REGS__EDITS__EDITS_bm,
+				ioread32(dpu->regs + REG(EDITS)));
+	dpu->edits = kcalloc(dpu->nedits, sizeof(*dpu->edits), GFP_KERNEL);
 	dpu->nports = FIELD_GET(DPU0_ECPF_REGS__VPORTS__VPORTS_bm,
 				ioread32(dpu->regs + REG(VPORTS)));
 	dpu->ports = kcalloc(dpu->nports, sizeof(*dpu->ports), GFP_KERNEL);
-	if (!dpu->rules || !dpu->conns || !dpu->ports) {
+	if (!dpu->rules || !dpu->conns || !dpu->edits || !dpu->ports) {
 		err = -ENOMEM;
 		goto err;
 	}

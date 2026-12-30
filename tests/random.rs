@@ -32,6 +32,9 @@ const CT: u8 = 2;
 const COUNTERS_LEN: usize = 16;
 /// Its commands' class for the exact table, and a connection's length.
 const CLASS_EXACT: u8 = 1;
+/// And for the edits, and one's length.
+const CLASS_EDIT: u8 = 4;
+const EDIT_CMD_LEN: usize = 48;
 const CONN_LEN: usize = 8 + dpu0::params::EXACT_BYTES as usize;
 /// A connection's result: another lookup, as it is tracked and established.
 const NEXT: [u8; 2] = [4, 3];
@@ -41,6 +44,10 @@ const ZONE: u16 = 9;
 /// destination MAC address `mac(i)`; one past them misses, to the CPU port.
 const RULES: [&[usize]; 5] = [&[1], &[2], &[0, 3], &[], &[0, 1, 2, 3]];
 const MISS: usize = RULES.len();
+/// Those that have the source MAC address made this, by an edit.
+const EDITED: [usize; 3] = [0, 2, 4];
+const EDIT: u8 = 5;
+const SOURCE: [u8; 6] = [2, 0xed, 0x17, 0xed, 0x17, 0xed];
 /// Then a ct rule, for `mac(TRACKED)`, to chain 1, and there a rule that
 /// takes the frames of a connection, to a function each side of it.
 const TRACKED: usize = MISS + 1;
@@ -148,8 +155,15 @@ impl Bench {
     }
 
     fn install(&mut self) {
+        let mut edit = [0; EDIT_CMD_LEN];
+        (edit[0], edit[1], edit[2]) = (CLASS_EDIT, SET, EDIT);
+        // A write of 6 bytes to byte 6.
+        (edit[9], edit[10]) = (6, 6);
+        edit[24..30].copy_from_slice(&SOURCE);
+        self.command(&edit, 0);
         for (i, vports) in RULES.iter().enumerate() {
             let mut cmd = [0; RULE_LEN];
+            cmd[5] = if EDITED.contains(&i) { EDIT } else { 0 };
             (cmd[1], cmd[2]) = (SET, i as u8);
             if vports.is_empty() {
                 cmd[4] = DROP;
@@ -319,6 +333,8 @@ impl Bench {
         for (place, bytes) in came {
             let id = self.number(&bytes);
             let f = &self.sent[id];
+            let edited = place != CPU && f.from != CPU && EDITED.contains(&f.bytes[5].into());
+            assert_eq!(bytes[6..12] == SOURCE, edited, "frame {id} at {place}");
             assert!(
                 f.to.contains(&place) || f.may_miss && place == CPU,
                 "frame {id} at {place}"
@@ -332,7 +348,11 @@ impl Bench {
         assert!(bytes.len() >= ID + 4, "part of a frame: {bytes:x?}");
         let id = u32::from_le_bytes(bytes[ID..ID + 4].try_into().unwrap()) as usize;
         assert!(
-            self.sent.get(id).is_some_and(|f| f.bytes == bytes),
+            self.sent.get(id).is_some_and(|f| {
+                f.bytes[..6] == bytes[..6]
+                    && f.bytes[12..] == bytes[12..]
+                    && (f.bytes[6..12] == bytes[6..12] || bytes[6..12] == SOURCE)
+            }),
             "not a frame sent: {bytes:x?}"
         );
         id

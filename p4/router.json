@@ -1,0 +1,300 @@
+{
+ "Pipe.filter": {
+  "kind": "ternary",
+  "chain": 0,
+  "fields": [
+   {
+    "name": "hdr.ipv4.isValid()",
+    "match": "ternary",
+    "byte": 19,
+    "bit": 7,
+    "width": 1
+   },
+   {
+    "name": "hdr.ipv4.ttl",
+    "match": "ternary",
+    "byte": 10,
+    "bit": 0,
+    "width": 8
+   },
+   {
+    "name": "hdr.ipv4.src",
+    "match": "ternary",
+    "byte": 2,
+    "bit": 0,
+    "width": 32
+   }
+  ],
+  "actions": {
+   "Pipe.route_it": {
+    "params": [],
+    "does": "next",
+    "head": [
+     19,
+     2,
+     1,
+     0
+    ]
+   },
+   "Pipe.to_slow_path": {
+    "params": [],
+    "does": "next",
+    "head": [
+     3,
+     255,
+     255,
+     255
+    ]
+   },
+   "Pipe.drop": {
+    "params": [],
+    "does": "drop"
+   }
+  }
+ },
+ "Pipe.neighbour": {
+  "kind": "exact",
+  "number": 1,
+  "fields": [
+   {
+    "name": "hdr.ipv4.isValid()",
+    "match": "exact",
+    "byte": 4,
+    "bit": 7,
+    "width": 1
+   },
+   {
+    "name": "hdr.ipv4.dst",
+    "match": "exact",
+    "byte": 0,
+    "bit": 0,
+    "width": 32
+   }
+  ],
+  "actions": {
+   "Pipe.next_hop": {
+    "params": [
+     [
+      "port",
+      9
+     ],
+     [
+      "src",
+      48
+     ],
+     [
+      "dst",
+      48
+     ]
+    ],
+    "does": "forward",
+    "value": {
+     "param": 0
+    },
+    "edit": {
+     "sum": 1,
+     "ops": [
+      [
+       0,
+       0,
+       12,
+       0
+      ],
+      [
+       18,
+       8,
+       1,
+       12
+      ]
+     ],
+     "data": [
+      {
+       "param": 2,
+       "shift": 40
+      },
+      {
+       "param": 2,
+       "shift": 32
+      },
+      {
+       "param": 2,
+       "shift": 24
+      },
+      {
+       "param": 2,
+       "shift": 16
+      },
+      {
+       "param": 2,
+       "shift": 8
+      },
+      {
+       "param": 2,
+       "shift": 0
+      },
+      {
+       "param": 1,
+       "shift": 40
+      },
+      {
+       "param": 1,
+       "shift": 32
+      },
+      {
+       "param": 1,
+       "shift": 24
+      },
+      {
+       "param": 1,
+       "shift": 16
+      },
+      {
+       "param": 1,
+       "shift": 8
+      },
+      {
+       "param": 1,
+       "shift": 0
+      },
+      255
+     ]
+    }
+   },
+   "Pipe.drop": {
+    "params": [],
+    "does": "drop"
+   },
+   "NoAction": {
+    "params": [],
+    "does": "next",
+    "value": {
+     "const": 0
+    }
+   }
+  }
+ },
+ "Pipe.route": {
+  "kind": "ternary",
+  "chain": 2,
+  "fields": [
+   {
+    "name": "hdr.ipv4.isValid()",
+    "match": "exact",
+    "byte": 19,
+    "bit": 7,
+    "width": 1
+   },
+   {
+    "name": "hdr.ipv4.dst",
+    "match": "lpm",
+    "byte": 6,
+    "bit": 0,
+    "width": 32
+   }
+  ],
+  "actions": {
+   "Pipe.next_hop": {
+    "params": [
+     [
+      "port",
+      9
+     ],
+     [
+      "src",
+      48
+     ],
+     [
+      "dst",
+      48
+     ]
+    ],
+    "does": "forward",
+    "value": {
+     "param": 0
+    },
+    "edit": {
+     "sum": 1,
+     "ops": [
+      [
+       0,
+       0,
+       12,
+       0
+      ],
+      [
+       18,
+       8,
+       1,
+       12
+      ]
+     ],
+     "data": [
+      {
+       "param": 2,
+       "shift": 40
+      },
+      {
+       "param": 2,
+       "shift": 32
+      },
+      {
+       "param": 2,
+       "shift": 24
+      },
+      {
+       "param": 2,
+       "shift": 16
+      },
+      {
+       "param": 2,
+       "shift": 8
+      },
+      {
+       "param": 2,
+       "shift": 0
+      },
+      {
+       "param": 1,
+       "shift": 40
+      },
+      {
+       "param": 1,
+       "shift": 32
+      },
+      {
+       "param": 1,
+       "shift": 24
+      },
+      {
+       "param": 1,
+       "shift": 16
+      },
+      {
+       "param": 1,
+       "shift": 8
+      },
+      {
+       "param": 1,
+       "shift": 0
+      },
+      255
+     ]
+    }
+   },
+   "Pipe.drop": {
+    "params": [],
+    "does": "drop"
+   },
+   "NoAction": {
+    "params": [],
+    "does": "next",
+    "head": [
+     3,
+     255,
+     255,
+     255
+    ]
+   }
+  }
+ }
+}

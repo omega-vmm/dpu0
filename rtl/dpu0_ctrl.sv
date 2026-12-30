@@ -3,15 +3,18 @@
 // device-writable. A command, its fields little-endian:
 //   0     class: CLASS_TABLE, the flow table (dpu0_table), or CLASS_EXACT,
 //         the exact table (dpu0_exact), or CLASS_PARSER, the parser's program
-//         (dpu0_parser), or CLASS_KEYSET, its keysets (dpu0_keysets)
+//         (dpu0_parser), or CLASS_KEYSET, its keysets (dpu0_keysets), or
+//         CLASS_EDIT, the edits (dpu0_edit)
 //   1     command: SET, DEL or READ, or CLASS_PARSER's COMMIT
-//   2-3   entry, but for SET in the exact table
+//   2-3   entry, but for SET in the exact table, where it is the edit of a
+//         frame that ACTION_FORWARD's entry forwards, or 0
 // and for SET, a rule, 8 bytes and twice the key's KEY_LEN in all:
 //   4     action: ACTION_FORWARD, ACTION_DROP, ACTION_CT, to go by its
 //         connection, or ACTION_EXACT, by any entry of the exact table's
 //   5     the chain of ACTION_CT and ACTION_EXACT, for the lookup after
-//   6-7   ACTION_FORWARD's vports, bit v vport v's; the others' table, in the
-//         exact table, which is a connection's zone
+//   6-7   and their table in the exact table, a connection's the zone; or
+//         ACTION_FORWARD's vports in 6, bit v vport v's, and its edit, or 0,
+//         in 5 and, the high half, 7
 //   8     key (dpu0_pkg), KEY_LEN bytes, then its mask, as many
 // where ACTION_EXACT has its keyset in the action's high half; or an entry of
 // the exact table, 8 bytes and EXACT_LEN in all:
@@ -27,14 +30,21 @@
 //   5     state                     6     next
 //   7     advance                   8-11  value
 //   12-15 mask                      16    need
+//   17    the layer it is, or 0
 //   18    the key's flags           19    its KEY_FLAGS2
 //   20-23 sel                       24-35 four fields: src, dst and len,
 //         none with a byte of the key another has
+// or an edit, 48 bytes in all, but for edit 0, which is none:
+//   4     EDIT_SUM, if the checksum of layer 5 is to be made up
+//   8     four ops, 4 bytes each: OP_COPY | OP_ADD and in the high half the
+//         layer it writes and, over that, that it copies from; dst; len, or 0
+//         if it is none; and src
+//   24    data
 // The parser's SET and DEL and the keysets' are of the program not in use,
 // which COMMIT, 8 bytes in all, puts in use for every frame after it, and the
 // other out:
 //   4-7   the first header's sel
-// They have no READ. Else SET puts a rule in the entry, and a match where the
+// They have no READ, nor have the edits. Else SET puts a rule in the entry, and a match where the
 // exact table has a place for it, the one it has if it is there, its counters
 // cleared; its result is that entry, 2 bytes. DEL takes the entry's out; READ's result is
 // the entry's counters, its frames then its bytes, 8 bytes each, which are
@@ -78,7 +88,7 @@ module dpu0_ctrl
 );
 
   localparam logic [7:0] CLASS_TABLE = 8'd0, CLASS_EXACT = 8'd1, CLASS_PARSER = 8'd2,
-                         CLASS_KEYSET = 8'd3;
+                         CLASS_KEYSET = 8'd3, CLASS_EDIT = 8'd4;
   localparam logic [7:0] SET = 8'd0, DEL = 8'd1, READ = 8'd2, COMMIT = 8'd3;
   localparam logic [3:0] ACTION_FORWARD = 4'd0, ACTION_DROP = 4'd1, ACTION_CT = 4'd2,
                          ACTION_EXACT = 4'd3, ACTION_NEXT = 4'd4;
@@ -86,7 +96,7 @@ module dpu0_ctrl
   localparam logic [7:0] ROW_DONE = 8'h01, ROW_SLOW = 8'h02, ROW_IHL = 8'h04;
   localparam int ROW_LEN = 36, COMMIT_LEN = 8;
   localparam int HEAD_LEN = 4, SET_LEN = 8 + 2 * KEY_LEN, MATCH_LEN = 8 + EXACT_LEN,
-                 PICKS_LEN = 4 + 2 * EXACT_LEN;
+                 PICKS_LEN = 4 + 2 * EXACT_LEN, EDIT_CMD_LEN = 24 + EDIT_LEN;
   localparam int READ_LEN = 16, PLACE_LEN = 2;
   localparam int BEATS = (8 * SET_LEN + DATA_W - 1) / DATA_W;
 
@@ -103,8 +113,9 @@ module dpu0_ctrl
   logic [7:0]  class_, command, flags, data;
   logic [3:0]  action, set;
   logic [15:0] entry, vports;
-  logic        exact, parser, keyset, ok, rule_ok, match_ok, row_ok, sel_ok, picks_ok, parser_ok,
-               read, place;
+  logic        exact, parser, keyset, edit, ok, rule_ok, match_ok, row_ok, sel_ok, picks_ok, edit_ok,
+               parser_ok, read, place;
+  logic [15:0] rule_edit;
 
   assign class_  = cmd_q[7:0];
   assign command = cmd_q[15:8];
@@ -116,16 +127,20 @@ module dpu0_ctrl
   assign vports  = cmd_q[63:48];
   assign exact   = class_ == CLASS_EXACT;
   assign keyset  = class_ == CLASS_KEYSET;
+  assign edit    = class_ == CLASS_EDIT;
   assign parser  = class_ == CLASS_PARSER;
   assign read    = command == READ;
   assign place   = exact && command == SET;
   assign rule_ok = chain_rlen >= 32'(SET_LEN) &&
                    (action == ACTION_EXACT ? set < 4'(KEYSETS) : set == '0) &&
                    (action == ACTION_DROP || action == ACTION_CT || action == ACTION_EXACT ||
-                    action == ACTION_FORWARD && vports != '0 && vports >> VPORTS == '0);
+                    action == ACTION_FORWARD && b(6) != '0 && b(6) >> VPORTS == '0 &&
+                    rule_edit < 16'(EDITS));
+  assign rule_edit = {b(7), b(5)};
   assign match_ok = chain_rlen >= 32'(MATCH_LEN) && chain_wlen >= 32'(PLACE_LEN + 1) &&
                     set == '0 && (action == ACTION_DROP || action == ACTION_NEXT ||
-                    action == ACTION_FORWARD && data != '0 && data >> VPORTS == '0);
+                    action == ACTION_FORWARD && data != '0 && data >> VPORTS == '0) &&
+                    (action == ACTION_FORWARD ? entry < 16'(EDITS) : entry == '0);
 
   // Byte i of the command.
   function automatic logic [7:0] b(int i);
@@ -149,7 +164,8 @@ module dpu0_ctrl
     row.flags   = {b(19), b(18)};
     row_ok      = chain_rlen >= 32'(ROW_LEN) && (flags & ~(ROW_DONE | ROW_SLOW | ROW_IHL)) == '0 &&
                   b(5) < 8'd16 && b(6) < 8'd16 && b(7) < 8'(BEAT) && b(16) <= 8'(BEAT) &&
-                  b(17) == '0;
+                  b(17) < 8'(LAYERS);
+    row.mark    = b(17)[1:0];
     sel_ok      = chain_rlen >= 32'(COMMIT_LEN);
     for (int i = 0; i < 4; i++) begin
       row.value[i] = b(8 + i);
@@ -179,9 +195,40 @@ module dpu0_ctrl
     end
   end
 
+  // An edit, whose ops are within the beat and its data.
+  edit_t edits;
+
+  always_comb begin
+    edits           = '0;
+    edits.sum       = b(4)[0];
+    edits.sum_layer = b(5)[1:0];
+    edit_ok = chain_rlen >= 32'(EDIT_CMD_LEN) && b(4) < 8'd2 && b(5) < 8'(LAYERS) &&
+              b(6) == '0 && b(7) == '0;
+    for (int i = 0; i < EDIT_LEN; i++) edits.data[i] = b(24 + i);
+    for (int o = 0; o < EDIT_OPS; o++) begin
+      edits.ops[o] = '{
+          valid: b(10 + 4*o) != '0,
+          copy:  b(8 + 4*o)[0],
+          add:   b(8 + 4*o)[1],
+          layer: b(8 + 4*o)[5:4],
+          from:  b(8 + 4*o)[7:6],
+          dst:   b(9 + 4*o)[5:0],
+          len:   b(10 + 4*o)[5:0],
+          src:   b(11 + 4*o)[5:0]
+      };
+      if (b(8 + 4*o)[3:2] != '0 || b(9 + 4*o) >= 8'(BEAT) || b(10 + 4*o) >= 8'(BEAT) ||
+          9'(b(9 + 4*o)) + 9'(b(10 + 4*o)) > 9'(BEAT) ||
+          9'(b(11 + 4*o)) + 9'(b(10 + 4*o)) > (b(8 + 4*o)[0] ? 9'(BEAT) : 9'(EDIT_LEN))) begin
+        edit_ok = 1'b0;
+      end
+    end
+  end
+
   assign parser_ok = command == COMMIT ? sel_ok :
                      entry < 16'(PARSE_ROWS) && (command == DEL || command == SET && row_ok);
   assign ok      = chain_rlen < 32'(HEAD_LEN) ? 1'b0 : parser ? parser_ok :
+                   edit ? entry != '0 && entry < 16'(EDITS) &&
+                          (command == DEL || command == SET && edit_ok) :
                    keyset ? entry < 16'(KEYSETS) &&
                             (command == DEL || command == SET && picks_ok) :
                    (class_ == CLASS_TABLE && entry < 16'(ENTRIES) ||
@@ -194,7 +241,9 @@ module dpu0_ctrl
     cmd        = '0;
     cmd.valid  = state_q == C_DO && ok;
     cmd.exact  = exact;
-    cmd.parser = parser || keyset;
+    cmd.parser = parser || keyset || edit;
+    cmd.edit   = edit;
+    cmd.edits  = edits;
     cmd.keyset = keyset;
     cmd.picks  = picks;
     cmd.row    = row;
@@ -205,14 +254,19 @@ module dpu0_ctrl
     cmd.key    = cmd_q[8*8+:KEY_W];
     cmd.mask   = cmd_q[8*(8+KEY_LEN)+:KEY_W];
     cmd.match  = '{number: vports, value: cmd_q[8*8+:8*EXACT_LEN]};
-    cmd.result = '{on: action == ACTION_NEXT, data: action == ACTION_DROP ? 8'd0 : data};
+    cmd.result = '{
+        on:   action == ACTION_NEXT,
+        data: action == ACTION_DROP ? 8'd0 : data,
+        edit: entry[EDIT_W-1:0]
+    };
     cmd.action = '{
         exact:  action == ACTION_CT || action == ACTION_EXACT,
         ct:     action == ACTION_CT,
         keyset: action == ACTION_EXACT ? set[KEYSET_W-1:0] : KEYSET_CT,
         chain:  data,
         number: vports,
-        vports: action == ACTION_FORWARD ? vports[7:0] : 8'd0
+        vports: action == ACTION_FORWARD ? b(6) : 8'd0,
+        edit:   rule_edit[EDIT_W-1:0]
     };
   end
 
