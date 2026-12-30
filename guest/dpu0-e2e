@@ -234,6 +234,8 @@ def p4_program(dev):
     rules apart."""
     handle = f"pci/{dev.name}"
     image = "vlan.p4b"
+    # A guest without firmware packages has none.
+    FIRMWARE.mkdir(parents=True, exist_ok=True)
     (FIRMWARE / image).write_bytes((P4 / image).read_bytes())
     (FIRMWARE / "cut.p4b").write_bytes((P4 / image).read_bytes()[:-1])
 
