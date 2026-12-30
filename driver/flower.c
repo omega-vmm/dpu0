@@ -260,7 +260,7 @@ unsupported:
  * bytes of result: 0 once the eSwitch has carried it out. A command that
  * times out leaves its chain to the device, and the controlq broken.
  */
-static int dpu_ctrl(struct dpu *dpu, size_t in, size_t out)
+int dpu_ctrl(struct dpu *dpu, size_t in, size_t out)
 {
 	struct dpu_ring *r = &dpu->ctrl;
 	bool used;
@@ -286,8 +286,7 @@ static int dpu_ctrl(struct dpu *dpu, size_t in, size_t out)
 }
 
 /* The head of a command on entry `index` of the table of `class`. */
-static struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 class, u8 command,
-			       u16 index)
+struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 class, u8 command, u16 index)
 {
 	struct dpu_cmd *c = &dpu->ctrl_buf->cmd;
 
@@ -704,6 +703,11 @@ static int dpu_flower_replace(struct dpu_port *port, struct flow_cls_offload *f)
 	}
 
 	mutex_lock(&dpu->table_lock);
+	if (dpu->program[0]) {
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch's parser has a program loaded, whose key is not flower's");
+		err = -EOPNOTSUPP;
+		goto out;
+	}
 	r = dpu_rule_find(dpu, f->cookie, &index);
 	if (r) {
 		old = r->zone;

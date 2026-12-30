@@ -159,6 +159,8 @@ static int dpu_eswitch_mode_set(struct devlink *devlink, u16 mode,
 static const struct devlink_ops dpu_devlink_ops = {
 	.eswitch_mode_get = dpu_eswitch_mode_get,
 	.eswitch_mode_set = dpu_eswitch_mode_set,
+	.flash_update = dpu_flash_update,
+	.info_get = dpu_info_get,
 };
 
 static int dpu_device_id(struct pci_dev *pdev)

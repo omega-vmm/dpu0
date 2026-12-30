@@ -44,6 +44,8 @@ that match are forwarded, replicated, dropped and counted in hardware.
 | [`rtl/dpu0_tally.sv`](rtl/dpu0_tally.sv) | Half of each counter, in RAM |
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
 | [`driver/flower.c`](driver/flower.c) | tc flower and conntrack offload |
+| [`driver/program.c`](driver/program.c) | The parser's program, by devlink |
+| [`p4/`](p4) | The P4 compiler, its tests, and programs |
 | [`tests/`](tests) | The RTL's tests, in Rust |
 | [`asic/timing.py`](asic/timing.py) | An estimate of the chip's timing in a 7 nm library, before layout, by OpenSTA, which is to be on the `PATH` |
 | [`guest/dpu0-e2e`](guest/dpu0-e2e) | The lab's check, of Open vSwitch's offload from both sides |
@@ -58,9 +60,23 @@ at, which put fields in the flow table's key. From reset it has the one that
 the driver's rules are for. Commands on the controlq write another and swap
 it in between two frames ([`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) has their
 layout). It sees a frame's first 64 bytes, and fills a key of `KEY_BYTES`: 32,
-64 or 128, of which the driver's rules take 32. The rest of a P4 pipeline, its
-tables, its actions and a compiler, is still to come, and the driver does not
-load programs yet.
+64 or 128, of which the driver's rules take 32.
+
+[`p4/dpu0-p4c`](p4/dpu0-p4c) compiles a P4 program's parser for it, by
+[p4c](https://github.com/p4lang/p4c), which it runs in Docker if it is not
+installed, and the driver loads that:
+
+```sh
+p4/dpu0-p4c --config 400g p4/ipv6.p4   # ipv6.p4b, and its key's layout, ipv6.key
+cp p4/ipv6.p4b /lib/firmware/          # in the DPU's OS
+devlink dev flash pci/0000:01:00.0 file ipv6.p4b
+```
+
+What the program's tables match is what goes in the key. The driver's own rules
+are for the program from reset, so it has either them or another program, and
+its next probe puts the first back. The rest of a P4 pipeline, its tables and
+its actions, is still to come: until then only the RTL's tests put a P4
+program's rules in the flow table.
 
 ## Its size
 
