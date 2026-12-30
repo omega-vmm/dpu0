@@ -40,12 +40,15 @@ are forwarded, replicated, dropped and counted in hardware.
 | [`rtl/dpu0_table.sv`](rtl/dpu0_table.sv) | The flow table, ternary |
 | [`rtl/dpu0_classify.sv`](rtl/dpu0_classify.sv) | The classifier, a pipeline of a frame a cycle |
 | [`rtl/dpu0_exact.sv`](rtl/dpu0_exact.sv) | The exact table, connections' too, a hash table in RAM |
+| [`rtl/dpu0_flows.sv`](rtl/dpu0_flows.sv) | The exact table in the DPU's memory, of which that is then a cache |
+| [`rtl/dpu0_dma.sv`](rtl/dpu0_dma.sv) | Its share of the DPU's link |
 | [`rtl/dpu0_keysets.sv`](rtl/dpu0_keysets.sv) | What of a frame's key it is looked up there by |
 | [`rtl/dpu0_edit.sv`](rtl/dpu0_edit.sv) | What is done to the headers of a frame forwarded |
 | [`rtl/dpu0_counters.sv`](rtl/dpu0_counters.sv) | The rules' and connections' counters |
 | [`rtl/dpu0_tally.sv`](rtl/dpu0_tally.sv) | Half of each counter, in RAM |
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
 | [`driver/flower.c`](driver/flower.c) | tc flower and conntrack offload |
+| [`driver/exact.c`](driver/exact.c) | The exact table's entries, in memory or in the chip |
 | [`driver/program.c`](driver/program.c) | P4 programs, by devlink, and their entries |
 | [`p4/`](p4) | The P4 compiler, its tests, the tool for a program's entries, and programs |
 | [`tests/`](tests) | The RTL's tests, in Rust |
@@ -98,6 +101,23 @@ yet. No header is added or taken off, and the egress is to do nothing.
 The driver's own rules, Open vSwitch's, are for the program from reset, so it
 has either them or a P4 program, and its next probe puts the first back.
 
+## Its exact table
+
+The exact table, of connections or a P4 program's entries, is in the memory of
+the DPU's OS, and the chip has those in use in a cache of `CONNS`. The driver
+allocates it as it loads, `table_entries` of 64 bytes each: 65,536 unless told
+otherwise, up to 16,777,216 if there is as much memory in one piece, half as
+many until there is, or 0 for the chip's own alone.
+
+A frame whose entry is not cached waits, one of `PARK`, while the chip reads
+the entry's set over the link, and then goes on through the switch
+([`rtl/dpu0_flows.sv`](rtl/dpu0_flows.sv)). Those that may be of its flow wait
+behind it, and other frames go ahead. One for which there is no place to wait
+is dropped, and register `LOST` counts it: so no more
+than `PARK` frames may miss in the time that memory takes, 32 in some 500 cycles
+at 400g. A set of the
+table takes four entries, and an entry past them is refused.
+
 ## Its size
 
 `[chip.params]` of [`ohm.toml`](ohm.toml) has the chip small, for simulation.
@@ -107,7 +127,8 @@ has either them or a P4 program, and its next probe puts the first back.
 | | Small | 400g |
 | --- | --- | --- |
 | Rules | 16 | 64 |
-| Entries in the exact table, one a connection's direction | 1,024 | 32,768 |
+| Entries of the exact table in the chip, one a connection's direction | 1,024 | 32,768 |
+| Frames that may wait for one that is in memory | 16 | 32 |
 | Bytes of a match there | 16 | 40 |
 | Edits of a frame's headers | 64 | 1,024 |
 | Frames a queue holds | 8 | 32 |
@@ -133,21 +154,24 @@ in the typical corner:
 
 | | Longest path, ps |
 | --- | --- |
-| Exact table | 487 |
-| Its keysets | 598 |
-| Classifier and counters | 709 |
+| Exact table's keysets | 598 |
+| Its share of the DPU's link | 662 |
+| Exact table, in the chip | 677 |
+| Classifier and counters | 695 |
 | virtio-net, the host's | 725 |
-| Flow table | 781 |
-| Editor | 798 |
-| Parser | 822 |
-| eSwitch's buffers and queues | 877 |
+| Flow table | 778 |
+| Editor | 784 |
+| Parser | 837 |
+| Exact table, in memory | 846 |
+| eSwitch's buffers and queues | 897 |
 | Virtqueue engine, the host's | 905 |
 
-So the eSwitch is within 1 GHz, its parser and buffers by less than the 10% or
-so that chance moves these, and the virtqueue engine is 5 ps over. In the slow
-corner only the exact table is, by 681 ps: the virtqueue engine takes 1,401,
-the buffers 1,378, the parser 1,273, the editor 1,228, the flow table 1,173,
-virtio-net 1,150, the classifier 1,104 and the keysets 905.
+So the eSwitch is within 1 GHz, its parser, its buffers and the exact table in
+memory by less than the 10% or so that chance moves these, and the virtqueue
+engine is 5 ps over. In the slow corner nothing is: the keysets are 5 ps over,
+the link's share takes 1,016, the exact table 1,034, the classifier 1,083,
+virtio-net 1,150, the flow table 1,169, the editor 1,212, the parser 1,293, the
+exact table in memory 1,326, the virtqueue engine 1,401 and the buffers 1,409.
 Wires' true lengths and paths between blocks are not in these.
 
 ## License

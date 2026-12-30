@@ -35,6 +35,8 @@ KEY_BYTES = 32
 EXACT_BYTES = 16
 # The edits that what forwards a frame can have done to its headers.
 EDITS = 64
+# The frames that may wait for their entry of the exact table in memory.
+PARK = 16
 # The parser's program: its rows, and the headers deep it goes.
 PARSE_ROWS = 32
 PARSE_STEPS = 4
@@ -56,6 +58,7 @@ RX_FRAMES = 4
 KEY_BYTES = 64
 EXACT_BYTES = 40
 EDITS = 1024
+PARK = 32
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [chip.pcie]

@@ -52,6 +52,9 @@ module dpu0_fns
     output logic             table_rst,
     output cmd_t             cmd,
     input  cmd_result_t      cmd_result,
+    input  logic             flows_on,
+    input  logic             flows_active,
+    input  logic [31:0]      flows_lost,
 
     output logic        busy
 );
@@ -73,6 +76,10 @@ module dpu0_fns
       assign hwif_in.EXACT.BYTES.next     = 16'(EXACT_LEN);
       assign hwif_in.EXACT.KEYSETS.next   = 16'(KEYSETS);
       assign hwif_in.EDITS.EDITS.next     = 16'(EDITS);
+      assign hwif_in.FLOWS.WAYS.next      = 8'(FLOW_WAYS);
+      assign hwif_in.FLOWS.LOG2.next      = 8'(FLOW_SET_W);
+      assign hwif_in.FLOWS.ACTIVE.next    = flows_active;
+      assign hwif_in.LOST.FRAMES.next     = flows_lost;
     end else begin : g_host
       `VIRTIO_PCI_REGS(dpu0_regs, f);
     end
@@ -253,6 +260,6 @@ module dpu0_fns
   end
 
   logic unused;
-  assign unused = ^{fn_active, bus_master, eth_rx_ready, cmd_result, up, rs_queue, ws_queue, ws_end, ws_err};
+  assign unused = ^{fn_active, bus_master, eth_rx_ready, cmd_result, flows_on, flows_active, flows_lost, up, rs_queue, ws_queue, ws_end, ws_err};
 
 endmodule

@@ -4,7 +4,8 @@
 //   0     class: CLASS_TABLE, the flow table (dpu0_table), or CLASS_EXACT,
 //         the exact table (dpu0_exact), or CLASS_PARSER, the parser's program
 //         (dpu0_parser), or CLASS_KEYSET, its keysets (dpu0_keysets), or
-//         CLASS_EDIT, the edits (dpu0_edit)
+//         CLASS_EDIT, the edits (dpu0_edit), or CLASS_FLOWS, the exact table
+//         in memory (dpu0_flows)
 //   1     command: SET, DEL or READ, or CLASS_PARSER's COMMIT
 //   2-3   entry, but for SET in the exact table, where it is the edit of a
 //         frame that ACTION_FORWARD's entry forwards, or 0
@@ -40,6 +41,14 @@
 //         layer it writes and, over that, that it copies from; dst; len, or 0
 //         if it is none; and src
 //   24    data
+// CLASS_FLOWS has no entries. Its SET has the exact table be a cache of one in
+// memory, of 1 << bytes 2-3 sets, from the address in bytes 8 to 15, a
+// multiple of 4096; that is once, until the tables' reset, and the exact
+// table's own commands are then refused. Its DEL has the eSwitch let go of
+// the entry of a match, of the table in 6-7 and the value from byte 8, once
+// what is under way with it is over: its counts are then in memory, and what
+// is there from before the command is what frames after it have. And its READ
+// reads a match's counts, all ones if they are not cached, but in memory.
 // The parser's SET and DEL and the keysets' are of the program not in use,
 // which COMMIT, 8 bytes in all, puts in use for every frame after it, and the
 // other out:
@@ -83,12 +92,14 @@ module dpu0_ctrl
 
     output cmd_t              cmd,
     input  cmd_result_t       cmd_result,
+    input  logic              table_rst,
+    input  logic              flows_on,
 
     output logic              busy
 );
 
   localparam logic [7:0] CLASS_TABLE = 8'd0, CLASS_EXACT = 8'd1, CLASS_PARSER = 8'd2,
-                         CLASS_KEYSET = 8'd3, CLASS_EDIT = 8'd4;
+                         CLASS_KEYSET = 8'd3, CLASS_EDIT = 8'd4, CLASS_FLOWS = 8'd5;
   localparam logic [7:0] SET = 8'd0, DEL = 8'd1, READ = 8'd2, COMMIT = 8'd3;
   localparam logic [3:0] ACTION_FORWARD = 4'd0, ACTION_DROP = 4'd1, ACTION_CT = 4'd2,
                          ACTION_EXACT = 4'd3, ACTION_NEXT = 4'd4;
@@ -97,13 +108,16 @@ module dpu0_ctrl
   localparam int ROW_LEN = 36, COMMIT_LEN = 8;
   localparam int HEAD_LEN = 4, SET_LEN = 8 + 2 * KEY_LEN, MATCH_LEN = 8 + EXACT_LEN,
                  PICKS_LEN = 4 + 2 * EXACT_LEN, EDIT_CMD_LEN = 24 + EDIT_LEN;
-  localparam int READ_LEN = 16, PLACE_LEN = 2;
+  localparam int READ_LEN = 16, PLACE_LEN = 2, FLOWS_LEN = 16;
   localparam int BEATS = (8 * SET_LEN + DATA_W - 1) / DATA_W;
 
   typedef enum logic [2:0] {C_IDLE, C_READ, C_DO, C_WRITE, C_FIN} state_t;
 
   state_t                   state_q;
   logic                     issued_q, sent_q, ok_q;
+  // As a command starts: that the exact table is in memory, and that one here
+  // has had an entry.
+  logic                     on_q, exact_q;
   // The result's length, and it.
   logic [4:0]               len_q;
   logic [$clog2(BEATS):0]   beat_q;
@@ -113,8 +127,8 @@ module dpu0_ctrl
   logic [7:0]  class_, command, flags, data;
   logic [3:0]  action, set;
   logic [15:0] entry, vports;
-  logic        exact, parser, keyset, edit, ok, rule_ok, match_ok, row_ok, sel_ok, picks_ok, edit_ok,
-               parser_ok, read, place;
+  logic        exact, parser, keyset, edit, flows, read, place;
+  logic        ok, rule_ok, match_ok, row_ok, sel_ok, picks_ok, edit_ok, parser_ok, flows_ok;
   logic [15:0] rule_edit;
 
   assign class_  = cmd_q[7:0];
@@ -128,6 +142,7 @@ module dpu0_ctrl
   assign exact   = class_ == CLASS_EXACT;
   assign keyset  = class_ == CLASS_KEYSET;
   assign edit    = class_ == CLASS_EDIT;
+  assign flows   = class_ == CLASS_FLOWS;
   assign parser  = class_ == CLASS_PARSER;
   assign read    = command == READ;
   assign place   = exact && command == SET;
@@ -226,13 +241,18 @@ module dpu0_ctrl
 
   assign parser_ok = command == COMMIT ? sel_ok :
                      entry < 16'(PARSE_ROWS) && (command == DEL || command == SET && row_ok);
+  assign flows_ok = command == SET ? chain_rlen >= 32'(FLOWS_LEN) && !on_q && !exact_q &&
+                                     entry <= 16'(FLOW_SET_W) && cmd_q[8*8+:12] == '0 :
+                    on_q && chain_rlen >= 32'(MATCH_LEN) &&
+                    (command == DEL || read && chain_wlen >= 32'(READ_LEN + 1));
   assign ok      = chain_rlen < 32'(HEAD_LEN) ? 1'b0 : parser ? parser_ok :
+                   flows ? flows_ok :
                    edit ? entry != '0 && entry < 16'(EDITS) &&
                           (command == DEL || command == SET && edit_ok) :
                    keyset ? entry < 16'(KEYSETS) &&
                             (command == DEL || command == SET && picks_ok) :
                    (class_ == CLASS_TABLE && entry < 16'(ENTRIES) ||
-                    exact && (place || entry < 16'(CONNS))) &&
+                    exact && !on_q && (place || entry < 16'(CONNS))) &&
                    (command == SET && (exact ? match_ok : rule_ok) ||
                     command == DEL ||
                     read && chain_wlen >= 32'(READ_LEN + 1));
@@ -240,7 +260,10 @@ module dpu0_ctrl
   always_comb begin
     cmd        = '0;
     cmd.valid  = state_q == C_DO && ok;
-    cmd.exact  = exact;
+    cmd.exact  = exact || flows;
+    cmd.flows  = flows;
+    cmd.base   = cmd_q[8*8+:64];
+    cmd.log2   = entry[4:0];
     cmd.parser = parser || keyset || edit;
     cmd.edit   = edit;
     cmd.edits  = edits;
@@ -287,6 +310,9 @@ module dpu0_ctrl
   end
 
   always_ff @(posedge clk) begin
+    if (state_q != C_DO) on_q <= flows_on;
+    if (table_rst) exact_q <= 1'b0;
+    else if (cmd.valid && exact && command == SET) exact_q <= 1'b1;
     if (!rst_n) begin
       state_q  <= C_IDLE;
       issued_q <= 1'b0;

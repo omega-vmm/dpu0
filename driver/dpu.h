@@ -26,8 +26,8 @@
  * Conntrack goes as a BlueField's: a rule in chain 0 whose action is ct
  * and a goto, and rules in that chain matching ct_state, go in the flow
  * table, and the ct rule binds the eSwitch to the zone's flowtable, whose
- * connections, once established, go in the exact table, each
- * direction an entry. A frame without its connection takes the slow path
+ * connections, once established, go in the exact table, each direction an
+ * entry, in this memory and cached by the eSwitch (exact.c). A frame without its connection takes the slow path
  * whole, and tc runs it from chain 0 in software. A zone's flowtable is
  * bound and unbound under ct_lock, never under table_lock, which its
  * callbacks take under the flowtable's own lock. The table's lowest numbered rule wins, so a
@@ -111,6 +111,7 @@
 #define DPU_CLASS_PARSER 2
 #define DPU_CLASS_KEYSET 3
 #define DPU_CLASS_EDIT 4
+#define DPU_CLASS_FLOWS 5
 #define DPU_SET 0
 #define DPU_DEL 1
 #define DPU_READ 2
@@ -215,6 +216,26 @@ struct dpu_counters {
 	__le64 packets;
 	__le64 bytes;
 } __packed;
+
+/* An entry of the exact table in memory, as the eSwitch reads it (dpu0_flows):
+ * that it is one, its edit and its command's head, then its match's value, and
+ * its counts, which the eSwitch writes.
+ */
+struct dpu_flow {
+	union {
+		struct {
+			__le16 used;
+			__le16 edit;
+			u8 action;
+			u8 chain;
+			__le16 number;
+		};
+		u64 word;
+	};
+	u8 value[40];
+	__le64 packets;
+	__le64 bytes;
+};
 
 /* What the controlq's chain points to: a command, then its result and ack. */
 struct dpu_ctrl_buf {
@@ -329,6 +350,9 @@ struct dpu_conn {
 	struct dpu_ct_zone *zone;
 	/* A P4 entry's, or 0. */
 	u16 edit;
+	/* What its place in memory had counted before it. */
+	u64 before_packets;
+	u64 before_bytes;
 	u64 reported_packets;
 	u64 reported_bytes;
 	u64 lastused;
@@ -359,8 +383,16 @@ struct dpu {
 	u16 exact_len;
 	u16 entries;
 	struct dpu_rule *rules;
-	u16 nconns;
+	/* The exact table's, in `flows`, if it is in memory, in sets of flow_ways,
+	 * and what is known of each; and their indices by their cookies.
+	 */
+	u32 nconns;
 	struct dpu_conn *conns;
+	struct xarray cookies;
+	struct dpu_flow *flows;
+	dma_addr_t flows_dma;
+	size_t flows_bytes;
+	u32 flow_ways;
 	u16 nedits;
 	struct dpu_edit *edits;
 	/* The P4 program loaded, if any: from the eSwitch's reset, it has that
@@ -401,12 +433,23 @@ int dpu_counts(struct dpu *dpu, u8 class, u16 index, u64 *packets, u64 *bytes);
 struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
 			       u16 *index);
 int dpu_rule_place(struct dpu *dpu, u32 prio);
-struct dpu_conn *dpu_conn_find(struct dpu *dpu, unsigned long cookie,
-			       u16 *index);
 int dpu_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 		 void *type_data);
 
+/* exact.c */
+int dpu_exact_init(struct dpu *dpu);
+int dpu_exact_start(struct dpu *dpu);
+void dpu_exact_fini(struct dpu *dpu);
+int dpu_exact_set(struct dpu *dpu, const u8 *head, u16 edit, const u8 *value);
+int dpu_exact_clear(struct dpu *dpu, u32 index);
+int dpu_exact_counts(struct dpu *dpu, u32 index, u64 *packets, u64 *bytes);
+struct dpu_conn *dpu_conn_find(struct dpu *dpu, unsigned long cookie,
+			       u32 *index);
+int dpu_conn_put(struct dpu *dpu, u32 index, struct dpu_conn conn);
+int dpu_conn_del(struct dpu *dpu, u32 index);
+
 /* program.c */
+void dpu_edit_put(struct dpu *dpu, u16 edit);
 int dpu_flash_update(struct devlink *devlink,
 		     struct devlink_flash_update_params *params,
 		     struct netlink_ext_ack *extack);

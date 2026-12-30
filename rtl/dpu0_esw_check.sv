@@ -1,6 +1,6 @@
 // What must hold of the packet buffer's slots (dpu0_esw) in each cycle, in
-// simulation: each slot is free, an ingress's, the classifier's, or that of
-// a frame sent on, one of them and no two; and a frame sent on is counted,
+// simulation: each slot is free, an ingress's, the classifier's, that of a
+// frame parked (dpu0_flows), or of one sent on, one of them and no two; and a frame sent on is counted,
 // in refs, once for each queue and egress it is still for.
 module dpu0_esw_check
   import dpu0_pkg::*;
@@ -15,6 +15,8 @@ module dpu0_esw_check
     input logic [N-1:0][INGRESS_SLOTS-1:0][SLOT_W-1:0] in_slots,
     input logic [CLASS_STAGES-1:0]      class_holds,
     input logic [CLASS_STAGES-1:0][SLOT_W-1:0] class_slots,
+    input logic [PARK-1:0]              park_holds,
+    input logic [PARK-1:0][SLOT_W-1:0]  park_slots,
     // The slots in each queue, and the frames it holds.
     input logic [SLOTS-1:0]             queued[NQUEUES],
     input logic [$clog2(QDEPTH+1)-1:0]  count[NQUEUES],
@@ -41,6 +43,7 @@ module dpu0_esw_check
       for (int c = 0; c < CLASS_STAGES; c++) begin
         owners[s] += int'(class_holds[c] && class_slots[c] == SLOT_W'(s));
       end
+      for (int p = 0; p < PARK; p++) owners[s] += int'(park_holds[p] && park_slots[p] == SLOT_W'(s));
       for (int i = 0; i < N; i++) begin
         for (int h = 0; h < INGRESS_SLOTS; h++) begin
           owners[s] += int'(in_holds[i][h] && in_slots[i][h] == SLOT_W'(s));

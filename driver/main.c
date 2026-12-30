@@ -128,7 +128,8 @@ static void dpu_teardown(struct dpu *dpu)
 	kfree(dpu->ports);
 	pci_free_irq_vectors(pdev);
 	kfree(dpu->edits);
-	kfree(dpu->conns);
+	if (dpu->regs)
+		dpu_exact_fini(dpu);
 	kfree(dpu->rules);
 	if (dpu->regs)
 		pci_iounmap(pdev, dpu->regs);
@@ -209,6 +210,7 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mutex_init(&dpu->table_lock);
 	mutex_init(&dpu->ct_lock);
 	INIT_LIST_HEAD(&dpu->zones);
+	xa_init(&dpu->cookies);
 	pci_set_drvdata(pdev, dpu);
 
 	err = pci_enable_device(pdev);
@@ -257,19 +259,19 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dpu->entries = FIELD_GET(DPU0_ECPF_REGS__ENTRIES__ENTRIES_bm,
 				 ioread32(dpu->regs + REG(ENTRIES)));
 	dpu->rules = kcalloc(dpu->entries, sizeof(*dpu->rules), GFP_KERNEL);
-	dpu->nconns = FIELD_GET(DPU0_ECPF_REGS__CONNS__CONNS_bm,
-				ioread32(dpu->regs + REG(CONNS)));
-	dpu->conns = kcalloc(dpu->nconns, sizeof(*dpu->conns), GFP_KERNEL);
 	dpu->nedits = FIELD_GET(DPU0_ECPF_REGS__EDITS__EDITS_bm,
 				ioread32(dpu->regs + REG(EDITS)));
 	dpu->edits = kcalloc(dpu->nedits, sizeof(*dpu->edits), GFP_KERNEL);
 	dpu->nports = FIELD_GET(DPU0_ECPF_REGS__VPORTS__VPORTS_bm,
 				ioread32(dpu->regs + REG(VPORTS)));
 	dpu->ports = kcalloc(dpu->nports, sizeof(*dpu->ports), GFP_KERNEL);
-	if (!dpu->rules || !dpu->conns || !dpu->edits || !dpu->ports) {
+	if (!dpu->rules || !dpu->edits || !dpu->ports) {
 		err = -ENOMEM;
 		goto err;
 	}
+	err = dpu_exact_init(dpu);
+	if (err)
+		goto err;
 
 	/* What tells the eSwitch from another's. */
 	switch_id = (u64)pci_domain_nr(pdev->bus) << 16 | pci_dev_id(pdev);
@@ -298,6 +300,9 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 					 VIRTIO_CONFIG_S_FEATURES_OK |
 					 VIRTIO_CONFIG_S_DRIVER_OK);
 	dpu_ring_kick(&dpu->rx);
+	err = dpu_exact_start(dpu);
+	if (err)
+		goto err;
 	for (v = 0; v < dpu->nports; v++) {
 		err = dpu_port_register(dpu, dpu->ports[v]);
 		if (err)

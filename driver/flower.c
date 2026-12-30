@@ -496,27 +496,14 @@ static int dpu_conn_reply(struct flow_rule *rule, bool *reply)
 	return 0;
 }
 
-struct dpu_conn *dpu_conn_find(struct dpu *dpu, unsigned long cookie,
-			       u16 *index)
-{
-	u16 i;
-
-	for (i = 0; i < dpu->nconns; i++) {
-		if (dpu->conns[i].used && dpu->conns[i].cookie == cookie) {
-			*index = i;
-			return &dpu->conns[i];
-		}
-	}
-	return NULL;
-}
-
 static int dpu_conn_replace(struct dpu_ct_zone *z, struct flow_cls_offload *f)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct dpu *dpu = z->dpu;
+	u8 value[DPU_KEY_MAX] = {};
 	struct dpu_tuple tuple;
-	struct dpu_cmd *c;
-	u16 index, old;
+	u8 head[4];
+	int index;
 	bool reply;
 	int err;
 
@@ -524,49 +511,30 @@ static int dpu_conn_replace(struct dpu_ct_zone *z, struct flow_cls_offload *f)
 	if (err)
 		return err;
 	mutex_lock(&dpu->table_lock);
-	/* The eSwitch chooses its entry: the one it has, if it is there. */
-	c = dpu_cmd(dpu, DPU_CLASS_EXACT, DPU_SET, 0);
-	c->action = DPU_ACTION_NEXT;
-	c->chain = KEY_CT_TRK | KEY_CT_EST | (reply ? KEY_CT_RPL : 0);
-	c->vports = cpu_to_le16(z->zone);
-	memcpy(c->match, &tuple, sizeof(tuple));
-	err = dpu_ctrl(dpu, DPU_CMD_MATCH + dpu->exact_len,
-		       sizeof(dpu->ctrl_buf->entry));
-	if (err)
-		goto unlock;
-	index = le16_to_cpu(dpu->ctrl_buf->entry);
-	if (index >= dpu->nconns) {
-		err = -EIO;
-		goto unlock;
-	}
-	/* One flow is one connection: an entry it had elsewhere is stale. */
-	if (dpu_conn_find(dpu, f->cookie, &old) && old != index) {
-		dpu_clear(dpu, DPU_CLASS_EXACT, old);
-		dpu->conns[old].used = false;
-	}
-	dpu->conns[index] = (struct dpu_conn){
-		.used = true,
+	head[0] = DPU_ACTION_NEXT;
+	head[1] = KEY_CT_TRK | KEY_CT_EST | (reply ? KEY_CT_RPL : 0);
+	put_unaligned_le16(z->zone, head + 2);
+	memcpy(value, &tuple, sizeof(tuple));
+	/* One flow is one connection, wherever it was before. */
+	index = dpu_exact_set(dpu, head, 0, value);
+	err = index < 0 ? index :
+	      dpu_conn_put(dpu, index, (struct dpu_conn){
 		.cookie = f->cookie,
 		.zone = z,
 		.lastused = jiffies,
-	};
-unlock:
+	});
 	mutex_unlock(&dpu->table_lock);
 	return err;
 }
 
 static int dpu_conn_destroy(struct dpu *dpu, struct flow_cls_offload *f)
 {
-	struct dpu_conn *c;
 	int err = -ENOENT;
-	u16 index;
+	u32 index;
 
 	mutex_lock(&dpu->table_lock);
-	c = dpu_conn_find(dpu, f->cookie, &index);
-	if (c)
-		err = dpu_clear(dpu, DPU_CLASS_EXACT, index);
-	if (!err)
-		c->used = false;
+	if (dpu_conn_find(dpu, f->cookie, &index))
+		err = dpu_conn_del(dpu, index);
 	mutex_unlock(&dpu->table_lock);
 	return err;
 }
@@ -575,12 +543,12 @@ static int dpu_conn_stats(struct dpu *dpu, struct flow_cls_offload *f)
 {
 	u64 packets, bytes;
 	struct dpu_conn *c;
-	u16 index;
+	u32 index;
 	int err;
 
 	mutex_lock(&dpu->table_lock);
 	c = dpu_conn_find(dpu, f->cookie, &index);
-	err = c ? dpu_counts(dpu, DPU_CLASS_EXACT, index, &packets, &bytes) : -ENOENT;
+	err = c ? dpu_exact_counts(dpu, index, &packets, &bytes) : -ENOENT;
 	if (!err) {
 		if (packets != c->reported_packets)
 			c->lastused = jiffies;
@@ -651,7 +619,7 @@ out:
  */
 static void dpu_ct_zone_put(struct dpu *dpu, struct dpu_ct_zone *z)
 {
-	u16 i;
+	u32 i;
 
 	if (!z)
 		return;
@@ -663,12 +631,9 @@ static void dpu_ct_zone_put(struct dpu *dpu, struct dpu_ct_zone *z)
 	list_del(&z->list);
 	nf_flow_table_offload_del_cb(z->ft, dpu_ct_cb, z);
 	mutex_lock(&dpu->table_lock);
-	for (i = 0; i < dpu->nconns; i++) {
-		if (dpu->conns[i].used && dpu->conns[i].zone == z) {
-			dpu_clear(dpu, DPU_CLASS_EXACT, i);
-			dpu->conns[i].used = false;
-		}
-	}
+	for (i = 0; i < dpu->nconns; i++)
+		if (dpu->conns[i].used && dpu->conns[i].zone == z)
+			dpu_conn_del(dpu, i);
 	mutex_unlock(&dpu->table_lock);
 	mutex_unlock(&dpu->ct_lock);
 	kfree(z);
