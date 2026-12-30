@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""dpu0-e2e SIDE: dpu0 from each side, `host` or `ecpf`.
+"""dpu0-e2e SIDE: dpu0 from each side, `host` or `ecpf`; then, by a P4 program,
+`p4-host` or `p4-ecpf`.
 
 The DPU's OS, Ubuntu on link ecpf, has the eSwitch manager's driver, dpu,
 make a representor of each vport, names them as NVIDIA's DPU OS does, and
@@ -20,12 +21,21 @@ Last, `devlink dev flash` loads a P4 program's parser, of p4/vlan.p4. The driver
 must refuse it while a flower rule is offloaded, and a flower rule while it is
 loaded, and have flower's program back from its next probe.
 
-The host's PF reaches the machine's tap through it, and its VFs come up."""
+The host's PF reaches the machine's tap through it, and its VFs come up.
 
+By p4/switch.p4, there is no OVS: this has its table of MAC addresses learn
+the host's and the machine's from the frames that take the slow path, by
+p4/dpu0-p4ctl, and passes those on itself. The host's pings are then to go by
+the entries, in hardware."""
+
+import importlib.machinery
+import importlib.util
 import re
+import select
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -266,6 +276,101 @@ def p4_program(dev):
     say("ok no P4 program beside a flower rule")
 
 
+def p4_host():
+    """The pings of the host's PF, to the machine's tap."""
+    # e2e-guest gives it its address, as a check before this one had it do.
+    for ifc in find("0x1af4", "0x1041").glob("virtio*/net/*"):
+        run("ip", "addr", "flush", "dev", ifc.name)
+    run("e2e-guest", "virtio-net")
+
+
+def p4_ecpf():
+    dev = find("0x1234", "0x0d01")
+    rebind(dev, "dpu")
+    run("udevadm", "settle")
+    reps = {}
+    for ifc in (dev / "net").iterdir():
+        run("ip", "link", "set", ifc.name, "up")
+        reps[bluefield_name(attr(ifc / "phys_port_name"))] = ifc.name
+    FIRMWARE.mkdir(parents=True, exist_ok=True)
+    (FIRMWARE / "switch.p4b").write_bytes((P4 / "switch.p4b").read_bytes())
+    run("devlink", "dev", "flash", f"pci/{dev.name}", "file", "switch.p4b")
+    loader = importlib.machinery.SourceFileLoader("p4ctl", str(P4 / "dpu0-p4ctl"))
+    p4ctl = importlib.util.module_from_spec(importlib.util.spec_from_loader("p4ctl", loader))
+    loader.exec_module(p4ctl)
+    program = p4ctl.Program(P4 / "switch.json", dev / "p4_entries")
+
+    # The uplink is port 0, and the host's PF 1.
+    learned, failed = {}, []
+    done = threading.Event()
+    learner = threading.Thread(
+        target=learn, args=(program, [reps["p0"], reps["pf0hpf"]], learned, failed, done))
+    learner.start()
+    try:
+        say("step ready")
+        ensure(any(line.strip() == "done" for line in sys.stdin), "ohm left before the host was done")
+    finally:
+        done.set()
+        learner.join()
+    ensure(not failed, f"learning: {failed}")
+    ensure(set(learned.values()) == {0, 1}, f"learned {learned}")
+    counts = {port: 0 for port in range(2)}
+    for mac, port in learned.items():
+        counts[port] += program.count("mac", {"vlan.vid": 0, "eth.dst": mac})[0]
+    for port, to in enumerate(["the uplink", "the host's PF"]):
+        what = f"the P4 table of MAC addresses forwarded {counts[port]} frames to {to}"
+        ensure(counts[port] >= MIN_OFFLOADED, f"{what}, not {MIN_OFFLOADED}")
+        say(f"ok {what}")
+
+    # An entry of the access list goes before it, and one gone is no more.
+    program.set("acl", {"std.ingress_port": 1}, "drop", priority=5)
+    program.set("acl", {"std.ingress_port": 1}, "allow", priority=5)
+    expect("entries", len(program.counts()), len(learned) + 1)
+    program.delete("acl", {"std.ingress_port": 1}, priority=5)
+    for mac in learned:
+        program.delete("mac", {"vlan.vid": 0, "eth.dst": mac})
+    expect("entries once deleted", len(program.counts()), 0)
+    ensure("No such file" in (refusal(
+        sys.executable, str(P4 / "dpu0-p4ctl"), str(P4 / "switch.json"), "del", "acl", "std.ingress_port=1") or ""),
+        "an entry was deleted twice")
+    say("ok no entry to delete twice")
+    # The driver goes with entries in the tables.
+    program.set("mac", {"vlan.vid": 0, "eth.dst": "02:00:00:00:00:01"}, "to_group", [3])
+    program.set("group", {"meta.group": 3}, "forward", [1])
+    rebind(dev, "dpu")
+    expect("driver after a P4 program", driver(dev), "dpu")
+    if int(attr(Path("/proc/sys/kernel/tainted"))) & TAINTS:
+        raise Failure("the kernel warned:\n" + output("dmesg"))
+    say("ok no kernel warning")
+
+
+def learn(program, reps, learned, failed, done):
+    """Until `done`, passes each frame from one of `reps` out of the other, and
+    has its source in `learned`, by its port. They go in the table of MAC
+    addresses once each port has one: a frame to an address there is not seen
+    here, and nor would its source be."""
+    ports = []
+    for ifc in reps:
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+        s.bind((ifc, 0))
+        # Not those that this sends: PACKET_IGNORE_OUTGOING.
+        s.setsockopt(263, 23, 1)
+        ports.append(s)
+    try:
+        while not done.is_set():
+            for s in select.select(ports, [], [], 0.1)[0]:
+                frame, port = s.recv(2048), ports.index(s)
+                mac = frame[6:12].hex(":")
+                if mac not in learned and not frame[6] & 1:
+                    learned[mac] = port
+                    if set(learned.values()) == {0, 1}:
+                        for m, p in learned.items():
+                            program.set("mac", {"vlan.vid": 0, "eth.dst": m}, "forward", [p])
+                ports[1 - port].send(frame)
+    except Exception as e:
+        failed.append(e)
+
+
 def refusal(*command):
     """What `command` fails with, or None."""
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -304,7 +409,7 @@ def tracked(rep, proto):
 
 
 try:
-    {"host": host, "ecpf": ecpf}[sys.argv[1]]()
-except (Failure, OSError, subprocess.CalledProcessError) as e:
+    {"host": host, "ecpf": ecpf, "p4-host": p4_host, "p4-ecpf": p4_ecpf}[sys.argv[1]]()
+except (Failure, OSError, ValueError, subprocess.CalledProcessError) as e:
     say(f"FAIL: {e}")
     sys.exit(1)

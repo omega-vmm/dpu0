@@ -326,6 +326,7 @@ static struct pci_driver dpu_driver = {
 	.id_table = dpu_ids,
 	.probe = dpu_probe,
 	.remove = dpu_remove,
+	.dev_groups = dpu_groups,
 };
 module_pci_driver(dpu_driver);
 

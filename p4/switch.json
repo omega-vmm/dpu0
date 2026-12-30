@@ -1,0 +1,162 @@
+{
+ "Pipe.acl": {
+  "kind": "ternary",
+  "chain": 0,
+  "fields": [
+   {
+    "name": "std.ingress_port",
+    "match": "ternary",
+    "byte": 0,
+    "bit": 0,
+    "width": 8
+   },
+   {
+    "name": "hdr.ipv4.isValid()",
+    "match": "ternary",
+    "byte": 19,
+    "bit": 7,
+    "width": 1
+   },
+   {
+    "name": "hdr.ipv4.src",
+    "match": "ternary",
+    "byte": 2,
+    "bit": 0,
+    "width": 32
+   },
+   {
+    "name": "hdr.ipv4.dst",
+    "match": "lpm",
+    "byte": 6,
+    "bit": 0,
+    "width": 32
+   }
+  ],
+  "actions": {
+   "Pipe.forward": {
+    "params": [
+     [
+      "port",
+      9
+     ]
+    ],
+    "does": "forward",
+    "value": {
+     "param": 0
+    }
+   },
+   "Pipe.drop": {
+    "params": [],
+    "does": "drop"
+   },
+   "Pipe.allow": {
+    "params": [],
+    "does": "next",
+    "head": [
+     19,
+     2,
+     1,
+     0
+    ]
+   }
+  }
+ },
+ "Pipe.mac": {
+  "kind": "exact",
+  "number": 1,
+  "fields": [
+   {
+    "name": "hdr.vlan.vid",
+    "match": "exact",
+    "byte": 6,
+    "bit": 4,
+    "width": 12
+   },
+   {
+    "name": "hdr.eth.dst",
+    "match": "exact",
+    "byte": 0,
+    "bit": 0,
+    "width": 48
+   }
+  ],
+  "actions": {
+   "Pipe.forward": {
+    "params": [
+     [
+      "port",
+      9
+     ]
+    ],
+    "does": "forward",
+    "value": {
+     "param": 0
+    }
+   },
+   "Pipe.drop": {
+    "params": [],
+    "does": "drop"
+   },
+   "Pipe.to_group": {
+    "params": [
+     [
+      "group",
+      8
+     ]
+    ],
+    "does": "next",
+    "value": {
+     "param": 0
+    }
+   }
+  }
+ },
+ "Pipe.group": {
+  "kind": "ternary",
+  "chain": 2,
+  "fields": [
+   {
+    "name": "meta.group",
+    "match": "ternary",
+    "byte": 18,
+    "bit": 0,
+    "width": 8
+   },
+   {
+    "name": "std.ingress_port",
+    "match": "ternary",
+    "byte": 0,
+    "bit": 0,
+    "width": 8
+   }
+  ],
+  "actions": {
+   "Pipe.forward": {
+    "params": [
+     [
+      "port",
+      9
+     ]
+    ],
+    "does": "forward",
+    "value": {
+     "param": 0
+    }
+   },
+   "Pipe.drop": {
+    "params": [],
+    "does": "drop"
+   },
+   "NoAction": {
+    "params": [],
+    "does": "next",
+    "head": [
+     3,
+     255,
+     255,
+     255
+    ]
+   }
+  }
+ }
+}

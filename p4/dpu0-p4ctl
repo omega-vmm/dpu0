@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""dpu0-p4ctl PROGRAM.json COMMAND: a P4 program's entries, in the DPU's OS.
+
+    dpu0-p4ctl switch.json tables
+    dpu0-p4ctl switch.json set acl ipv4.dst=10.0.0.0/8 -- forward 0
+    dpu0-p4ctl switch.json set mac vlan.vid=7 eth.dst=02:00:00:00:00:0a -- forward 1
+    dpu0-p4ctl switch.json count mac vlan.vid=7 eth.dst=02:00:00:00:00:0a
+    dpu0-p4ctl switch.json del mac vlan.vid=7 eth.dst=02:00:00:00:00:0a
+
+PROGRAM.json is dpu0-p4c's, of the program that `devlink dev flash` has
+loaded. A field of an exact match is given a value; of an lpm, a value/length;
+and of a ternary one, a value&mask, whose fields left out match anything. The
+greatest --priority that a frame matches wins. An entry is known by its
+table, match and priority: set again, it has its new action. A frame that no
+table forwards or drops goes up its port's representor."""
+
+import argparse
+import hashlib
+import json
+import os
+import struct
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dpu0_tables
+from dpu0_tables import Error
+
+DEVICES = Path("/sys/bus/pci/devices")
+# struct dpu_p4_write and struct dpu_p4_read of driver/dpu.h.
+KEY_MAX = 128
+WRITE = struct.Struct(f"<BBHIQ4s{KEY_MAX}s{KEY_MAX}s")
+READ = struct.Struct("<QQQQ")
+SET, DEL = 0, 1
+
+
+def device():
+    """The eSwitch manager's p4_entries."""
+    found = list(DEVICES.glob("*/p4_entries"))
+    if len(found) != 1:
+        raise Error(f"{len(found)} devices have P4 entries: --device says which")
+    return found[0]
+
+
+class Program:
+    def __init__(self, info, path=None):
+        self.tables = json.loads(Path(info).read_text())
+        self.path = path or device()
+
+    def write(self, op, table, match, action=None, params=(), priority=0):
+        if action is None:
+            # The match alone is wanted: any action has one.
+            name = dpu0_tables.find(self.tables, table, "table")
+            action, a = next(iter(self.tables[name]["actions"].items()))
+            params = [0] * len(a["params"])
+        kind, order, head, bits = dpu0_tables.entry(
+            self.tables, table, match, action, params, priority)
+        exact = kind == "exact"
+        key = bytes(bits.get(b, (0, 0))[0] for b in range(KEY_MAX))
+        mask = bytes(bits.get(b, (0, 0))[1] for b in range(KEY_MAX))
+        # An exact entry's table is in its head, and a rule's chain in its key.
+        of = struct.pack("<BI", exact, order) + (bytes(head[2:]) if exact else b"") + key + mask
+        cookie = int.from_bytes(hashlib.sha256(of).digest()[:8], "little") | 1
+        if op is not None:
+            data = WRITE.pack(op, exact, 0, order, cookie, bytes(head), key, mask)
+            fd = os.open(self.path, os.O_WRONLY)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+        return cookie
+
+    def set(self, table, match, action, params=(), priority=0):
+        return self.write(SET, table, match, action, params, priority)
+
+    def delete(self, table, match, priority=0):
+        return self.write(DEL, table, match, priority=priority)
+
+    def counts(self):
+        """Each entry's frames and bytes, by its cookie."""
+        counts = {}
+        with open(self.path, "rb", buffering=0) as f:
+            while data := f.read(4096):
+                for cookie, packets, size, _ in READ.iter_unpack(data):
+                    if cookie:
+                        counts[cookie] = packets, size
+        return counts
+
+    def count(self, table, match, priority=0):
+        cookie = self.write(None, table, match, priority=priority)
+        try:
+            return self.counts()[cookie]
+        except KeyError:
+            raise Error("no such entry") from None
+
+
+def fields(args):
+    """A match, of `field=value`s."""
+    match = {}
+    for arg in args:
+        name, given, value = arg.partition("=")
+        if not given:
+            raise Error(f"{arg} is no field=value")
+        for by in "/&":
+            if by in value:
+                value = tuple(value.split(by, 1))
+                break
+        match[name] = value
+    return match
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
+    args.add_argument("--device", help="the eSwitch manager's PCI address")
+    args.add_argument("program", type=Path)
+    command = args.add_subparsers(dest="command", required=True)
+    command.add_parser("tables", help="the program's tables, their fields and actions")
+    for name in ["set", "del", "count"]:
+        c = command.add_parser(name)
+        c.add_argument("--priority", type=int, default=0)
+        c.add_argument("table")
+        c.add_argument("match", nargs="*", metavar="field=value")
+        if name == "set":
+            c.usage = "%(prog)s [--priority N] table [field=value ...] -- action [parameter ...]"
+    argv = sys.argv[1:]
+    then = argv[argv.index("--") + 1 :] if "--" in argv else []
+    args = args.parse_args(argv[: argv.index("--")] if "--" in argv else argv)
+    try:
+        if args.command == "tables":
+            for name, t in json.loads(args.program.read_text()).items():
+                match = " ".join(f"{f['name']}:{f['match']}" for f in t["fields"])
+                print(f"{name}: {match}")
+                for action, a in t["actions"].items():
+                    print(f"  {action}({', '.join(p for p, _ in a['params'])})")
+            return
+        path = DEVICES / args.device / "p4_entries" if args.device else None
+        program = Program(args.program, path)
+        match = fields(args.match)
+        if args.command == "set":
+            if not then:
+                raise Error("no action: -- action [parameter ...]")
+            program.set(args.table, match, then[0], then[1:], args.priority)
+        elif args.command == "del":
+            program.delete(args.table, match, args.priority)
+        else:
+            print("{} frames, {} bytes".format(*program.count(args.table, match, args.priority)))
+    except (Error, OSError, ValueError) as e:
+        sys.exit(f"dpu0-p4ctl: {e}")
+
+
+if __name__ == "__main__":
+    main()

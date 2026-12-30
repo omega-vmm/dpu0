@@ -1370,13 +1370,17 @@ const P4_VLAN: P4 = P4 {
     image: include_bytes!("../p4/vlan.p4b"),
     key: include_str!("../p4/vlan.key"),
 };
+const P4_SWITCH: P4 = P4 {
+    image: include_bytes!("../p4/switch.p4b"),
+    key: include_str!("../p4/switch.key"),
+};
 const P4_IPV6: P4 = P4 {
     image: include_bytes!("../p4/ipv6.p4b"),
     key: include_str!("../p4/ipv6.key"),
 };
 
 impl P4 {
-    const HEAD: usize = 48;
+    const HEAD: usize = 52;
     const ROW: usize = 32;
 
     fn u16(&self, at: usize) -> u16 {
@@ -1386,16 +1390,32 @@ impl P4 {
     /// Loads it, as the driver does.
     fn load(&self, esw: &mut Esw) {
         assert_eq!(&self.image[..4], b"DPU0");
-        let rows = self.image[Self::HEAD..].chunks(Self::ROW);
-        assert_eq!(rows.len(), usize::from(self.u16(6)));
-        for (i, row) in (0..).zip(rows) {
+        let (rows, rest) = self.image[Self::HEAD..].split_at(Self::ROW * usize::from(self.u16(6)));
+        for (i, row) in (0..).zip(rows.chunks(Self::ROW)) {
             let cmd = [&head(CLASS_PARSER, SET, i), row].concat();
             assert_eq!(esw.command(&cmd, 1), [OK], "row {i}");
         }
         for i in self.u16(6)..params::PARSE_ROWS as u16 {
             assert_eq!(esw.command(&head(CLASS_PARSER, DEL, i), 1), [OK]);
         }
+        let (key, exact) = (usize::from(self.u16(8)), usize::from(self.u16(48)));
+        let (keysets, rules) = rest.split_at(2 * exact * usize::from(KEYSETS - 1));
+        for i in 1..KEYSETS {
+            let picks = &keysets[2 * exact * usize::from(i - 1)..];
+            let picks: Vec<_> = (0..exact).map(|b| (picks[b], picks[exact + b])).collect();
+            assert_eq!(esw.command(&keyset(i, &picks), 1), [OK], "keyset {i}");
+        }
         esw.commit(self.image[12..16].try_into().unwrap());
+        // Its own rules, after every other.
+        let rules = rules.chunks(4 + 2 * key).rev();
+        assert_eq!(rules.len(), usize::from(self.u16(50)));
+        for (i, r) in (1..).zip(rules) {
+            let mut rule = Rule { action: r[0], chain: r[1], ..Rule::default() };
+            rule.vports = u16::from_le_bytes([r[2], r[3]]);
+            rule.key[..key].copy_from_slice(&r[4..4 + key]);
+            rule.mask[..key].copy_from_slice(&r[4 + key..]);
+            esw.install(params::ENTRIES as u16 - i, &rule);
+        }
     }
 
     /// `rule`, of frames whose field `name` is `value`, right-aligned.
@@ -1446,11 +1466,12 @@ fn a_p4_program_parses_vlans_and_options() {
     // Another VLAN, port, and a fragment past the first.
     let other = udp([10, 0, 0, 1], 54);
     for f in [tagged(&dns(0, 0), 8), tagged(&other, 7), other, tagged(&dns(0, 5), 7)] {
-        esw.ecpf.post(1);
         assert!(esw.host[0].send(&f).is_empty());
-        assert_eq!(esw.packet_in(), Some((1, f)));
     }
     assert_eq!((esw.counters(0).0, esw.counters(1).0), (3, 1));
+    // Its table's default drops them, the last of its rules.
+    assert_eq!(esw.counters(params::ENTRIES as u16 - 1).0, 4);
+    assert_eq!(esw.packet_in(), None);
 }
 
 #[test]
@@ -1478,10 +1499,10 @@ fn a_p4_program_parses_ipv6_addresses() {
     let mut last = dst;
     last[15] ^= 1;
     for f in [udp6(&dst, &src, 53), udp6(&src, &last, 53), udp6(&src, &dst, 54)] {
-        esw.ecpf.post(1);
         assert!(esw.host[0].send(&f).is_empty());
-        assert_eq!(esw.packet_in(), Some((1, f)));
     }
+    assert_eq!(esw.counters(params::ENTRIES as u16 - 1).0, 3, "its table's default");
+    assert_eq!(esw.packet_in(), None);
 }
 
 /// The command that has keyset `index` pick these bytes of the key, and these
@@ -1611,4 +1632,46 @@ fn a_commit_amid_frames_swaps_the_keysets_with_the_parser() {
         both += u32::from(new > 0 && old > 0);
     }
     assert!(both > 2, "{both} commits came amid the frames");
+}
+
+/// All three of `p4/switch.p4`'s tables: its access list, by default on to its
+/// MAC addresses, number 1 in the exact table, and its groups, in chain 2.
+#[test]
+fn a_p4_program_switches_by_its_tables() {
+    if KEY_LEN < usize::from(P4_SWITCH.u16(8)) || EXACT_LEN < usize::from(P4_SWITCH.u16(48)) {
+        return;
+    }
+    let mut esw = Esw::new();
+    P4_SWITCH.load(&mut esw);
+    let acl = P4_SWITCH.field(Rule::default().in_chain(0), "ipv4.isValid()", &[1]);
+    esw.install(0, &P4_SWITCH.field(acl, "ipv4.dst", &[10, 9, 9, 9]).drop());
+    let group = |g, to| Rule::default().in_chain(2).ct_state(g, 0xff).forward_each(to);
+    esw.install(1, &group(3, &[2, 3]));
+    let mac = |i: u8| [2, 0, 0, 0, 0, i];
+    // As the keyset has it: the address, then the VLAN.
+    for (i, vid, action, data) in [
+        (1, 0, ACTION_FORWARD, 1 << 0),
+        (1, 7, ACTION_FORWARD, 1 << 2),
+        (2, 0, ACTION_NEXT, 3),
+    ] {
+        let value = [&mac(i)[..], &[0, vid]].concat();
+        assert_eq!(esw.command(&entry(1, &value, action, data), 3)[2..], [OK]);
+    }
+    let to = |i, ip| frame(mac(i), 0x0800, &udp(ip, 53)[14..]);
+    let f = to(1, [10, 0, 0, 1]);
+    assert_eq!(esw.host[0].send(&f), std::slice::from_ref(&f), "to the uplink");
+    let f = tagged(&f, 0xa007);
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.host[1].recv(), Some(f), "in another VLAN, by any priority");
+    esw.host[1].post(1);
+    let f = to(2, [10, 0, 0, 1]);
+    assert!(esw.host[0].send(&f).is_empty());
+    for h in [1, 2] {
+        assert_eq!(esw.host[h].recv().as_ref(), Some(&f), "to a group");
+    }
+    assert!(esw.host[0].send(&to(1, [10, 9, 9, 9])).is_empty(), "the list drops it");
+    assert_eq!(esw.packet_in(), None);
+    let f = to(3, [10, 0, 0, 1]);
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.packet_in(), Some((1, f)), "a MAC address not there");
 }
