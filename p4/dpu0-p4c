@@ -10,7 +10,8 @@ from p4c-bm2-ss if that is on the PATH, or else from P4C's image in Docker. A
              row's command (rtl/dpu0_ctrl.sv); keysets 1 to 3, each the key's
              bytes that a value's are and then the bits of each; and the
              rules of the program's own, its tables' defaults, each the four
-             bytes of its action, its key and its mask
+             bytes of its action, bytes 4 to 47 of its edit's command, its
+             key and its mask
   NAME.key   where a frame's key has each field that the ingress's tables
              match: the field, the key's byte it starts in, the bit of that,
              0 the most significant, and its width in bits
@@ -25,8 +26,9 @@ ended before it. What the chip has no way to do is an error, as is a program
 too long for it, by ohm.toml's sizes, or --config's.
 
 The tables are the ingress's, up to three that a frame goes through, whose
-actions forward or drop it (dpu0_tables.py). What rewrites a header is not
-compiled yet, and so the egress and the deparser are to do nothing."""
+actions forward or drop it, and rewrite the headers of what they forward
+(dpu0_tables.py). A header is not added or taken off, and so the egress is to
+do nothing, and the deparser to emit what was parsed as it was."""
 
 import argparse
 import json
@@ -39,7 +41,9 @@ from pathlib import Path
 from shutil import which
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dpu0_tables import KEY_CHAIN, KEY_STATE, KEYSETS, Error, Tables
+from dpu0_tables import (
+    KEY_CHAIN, KEY_STATE, KEYSETS, LAYERS, VALID, Error, Tables, evaluate, rewritten,
+)
 
 P4C = "p4lang/p4c@sha256:902b9000d35e3ebade26b87c33769691ff53c781b605b7b2ec7a62da34bfe17a"
 
@@ -63,14 +67,15 @@ FLAGS = [(19, 1 << b) for b in range(8)] + [(1, 1 << b) for b in range(8) if b !
 # it takes, the first header's sel, the program's name, the exact table's bytes
 # it takes, and its own rules.
 HEAD = struct.Struct("<4sHHHH4s32sHH")
-MAGIC, VERSION = b"DPU0", 2
+MAGIC, VERSION = b"DPU0", 3
 
 DONE = None
-VALID = "$valid$"
 
 
-Row = namedtuple("Row", "flags state next advance value mask need key_flags sel fields")
-Program = namedtuple("Program", "rows sel steps key_bytes layout")
+Row = namedtuple("Row", "flags state next advance value mask need mark key_flags sel fields")
+# Its layers are the headers that its rows mark the start of, each its number;
+# its bits, each header's fields; and it is odd if a header's length is.
+Program = namedtuple("Program", "rows sel steps key_bytes layout layers bits odd")
 # A state of the chip's parser: of `parse`, a P4 state's name, its `piece`,
 # and once its select is decided, the state it goes to.
 At = namedtuple("At", "parse piece decided to")
@@ -82,7 +87,7 @@ Piece = namedtuple("Piece", "header base runs first")
 def pack(row):
     fields = [*row.fields, *[(0, 0, 0)] * (FIELDS - len(row.fields))]
     return bytes(
-        [row.flags, row.state, row.next, row.advance, *row.value, *row.mask, row.need, 0]
+        [row.flags, row.state, row.next, row.advance, *row.value, *row.mask, row.need, row.mark]
         + [*row.key_flags, *row.sel]
         + [b for f in fields for b in f]
     )
@@ -102,31 +107,9 @@ def image(program, tables, name):
         out += bytes(b for b, _ in picks) + bytes(m for _, m in picks)
     for rule in tables.static:
         match = dict(rule["match"])
-        out += bytes(rule["head"]) + bytes(match.get(b, 0) for b in range(key))
+        out += bytes(rule["head"]) + rule["edit"] + bytes(match.get(b, 0) for b in range(key))
         out += bytes(0xFF if b in match else 0 for b in range(key))
     return out
-
-
-def evaluate(e, field):
-    """BMv2 expression `e`, by `field` of a header's and a field's name."""
-    kind, v = e["type"], e["value"]
-    if kind == "expression":
-        if "op" not in v:
-            return evaluate(v, field)
-        left = evaluate(v["left"], field) if v.get("left") else 0
-        right = evaluate(v["right"], field)
-        ops = {
-            "+": lambda: left + right, "-": lambda: left - right, "*": lambda: left * right,
-            "&": lambda: left & right, "|": lambda: left | right, "^": lambda: left ^ right,
-            "<<": lambda: left << right, ">>": lambda: left >> right,
-        }
-        if v["op"] in ops:
-            return ops[v["op"]]()
-    if kind == "hexstr":
-        return int(v, 16)
-    if kind == "field":
-        return field(*v)
-    raise Error(f"an expression of {v.get('op', kind) if isinstance(v, dict) else kind}")
 
 
 def fails(state):
@@ -144,6 +127,7 @@ def fails(state):
 class Compiler:
     def __init__(self, bmv2, key_bytes, rows, steps):
         self.key_bytes, self.max_rows, self.max_steps = key_bytes, rows, steps
+        self.bmv2 = bmv2
         types = {t["name"]: t for t in bmv2["header_types"]}
         self.bits = {}  # a header's fields, each its first bit and width
         self.length = {}
@@ -162,6 +146,7 @@ class Compiler:
         self.states = {s["name"]: s for s in parser["parse_states"]}
         self.first = parser["init_state"]
         self.read_keys(bmv2)
+        self.read_layers(bmv2)
         self.place()
         self.parsed = {name: self.parse(s) for name, s in self.states.items() if self.reached(name)}
 
@@ -197,6 +182,51 @@ class Compiler:
                         self.used.setdefault(header, set()).add(field)
                     else:
                         raise Error(f"{table['name']} matches {key['name']}, a varbit")
+
+    def read_layers(self, bmv2):
+        """The headers that actions rewrite, or by, each a layer of the
+        chip's: that which a frame starts with is 0, and rows mark others."""
+        starts = self.states[self.first]
+        while not starts["parser_ops"] and len(starts["transitions"]) == 1:
+            to = starts["transitions"][0]["next_state"]
+            if to is DONE:
+                break
+            starts = self.states[to]
+        first = next((op["parameters"][0]["value"] for op in starts["parser_ops"]
+                      if op["op"] == "extract"), None)
+        self.layers = {}
+        for header in rewritten(bmv2, self.bits):
+            self.layers[header] = 0 if header == first else 1 + len(set(self.layers) - {first})
+        if max(self.layers.values(), default=0) >= LAYERS:
+            raise Error(f"{len(self.layers)} headers are rewritten, past {LAYERS}")
+
+    def asked(self, header):
+        """Whether a row is to say that a frame has `header`, or where."""
+        return header in self.flag or self.layers.get(header, 0) != 0
+
+    def check_deparser(self, bmv2):
+        """The chip sends a frame's headers as they came."""
+        (deparser,) = bmv2["deparsers"]
+        order = {h: i for i, h in enumerate(deparser["order"])}
+        reached = {n: s for n, s in self.states.items() if self.reached(n)}
+        has = {
+            n: [op["parameters"][0]["value"] for op in s["parser_ops"]
+                if op["op"] in ("extract", "extract_VL")]
+            for n, s in reached.items()
+        }
+        for n in reached:
+            seen, todo = set(), [n]
+            while todo:
+                for t in self.states[todo.pop()]["transitions"]:
+                    if (to := t["next_state"]) is not DONE and to not in seen:
+                        seen.add(to)
+                        todo.append(to)
+            for i, h in enumerate(has[n]):
+                if h not in order:
+                    raise Error(f"the deparser does not emit {h}: the chip takes no header off")
+                for after in [*has[n][i + 1 :], *(h for s in seen for h in has[s])]:
+                    if order.get(after, len(order)) <= order[h]:
+                        raise Error(f"the deparser emits {after} before {h}, which it is parsed after")
 
     def place(self):
         """Gives each field a place in the key, and a header that a table asks
@@ -436,7 +466,7 @@ class Compiler:
             return False
         seen.add(state)
         pieces, _, _, cases, _ = self.parsed[state]
-        return any(p.runs or p.header in self.flag for p in pieces) or any(
+        return any(p.runs or self.asked(p.header) for p in pieces) or any(
             self.wanted(to, seen) for _, _, to in cases
         )
 
@@ -469,7 +499,9 @@ class Compiler:
             raise Error(f"the parser takes {len(rows)} rows, past {self.max_rows}")
         layout = self.layout()
         key_bytes = max(byte + (bit + width + 7) // 8 for _, byte, bit, width in layout)
-        return Program(rows, self.sel(first), steps, key_bytes, layout)
+        self.check_deparser(self.bmv2)
+        odd = any(n % 2 for n in self.length.values())
+        return Program(rows, self.sel(first), steps, key_bytes, layout, self.layers, self.bits, odd)
 
     def rows(self, at):
         """The rows of `at`: each a value and mask, by the header's bytes, the
@@ -492,7 +524,7 @@ class Compiler:
                 return self.enter(to)
             rest = pieces[at.piece + 1 :]
             if decided and self.enter(to) is DONE and not any(
-                p.runs or p.header in self.flag for p in rest
+                p.runs or self.asked(p.header) for p in rest
             ):
                 return DONE
             return At(at.parse, at.piece + 1, decided, to if decided else DONE)
@@ -526,6 +558,7 @@ class Compiler:
             value=tuple(value.get(b, 0) for b in [*by, *[None] * (SELECTS - len(by))]),
             mask=tuple(mask.get(b, 0) for b in [*by, *[None] * (SELECTS - len(by))]),
             need=self.length[here.header] if here.first else 0,
+            mark=self.layers.get(here.header, 0) if here.first else 0,
             key_flags=tuple(flags),
             sel=self.sel(to),
             fields=tuple((lo - here.base, self.at[here.header, lo], hi - lo) for lo, hi in here.runs),
@@ -579,7 +612,7 @@ def main():
         bmv2 = frontend(args.program)
         parser, exact = sizes(args.config)
         program = Compiler(bmv2, *parser).compile()
-        tables = Tables(bmv2, program.layout, exact)
+        tables = Tables(bmv2, program, exact)
     except (Error, OSError) as e:
         sys.exit(f"dpu0-p4c: {args.program}: {e}")
     for path, data in files(program, tables, out).items():

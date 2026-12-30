@@ -187,7 +187,8 @@ module dpu0_esw
       .grant(alloc_granted)
   );
 
-  // The packet buffer: each bank's write port to an ingress in turn, whose
+  // The packet buffer: each bank's write port to the classifier, for the first
+  // beat of a frame that it has edited, or else to an ingress in turn, whose
   // beat is written the cycle after, long before its frame is read; and its
   // read port to an egress, whose beat it has the cycle after.
   logic [N-1:0]             rd, rd_granted;
@@ -197,17 +198,29 @@ module dpu0_esw
   logic [N-1:0][BANK_W-1:0] rd_bank_q;
   logic [N-1:0][511:0]      rd_data;
   logic [N-1:0][511:0]      wr_data_q;
+  logic                     edit_wr;
+  logic [SLOT_W-1:0]        edit_slot;
+  logic [511:0]             edit_data, edit_data_q;
+  logic [BUF_W-1:0]         edit_addr;
 
-  always_ff @(posedge clk) wr_data_q <= wr_data;
+  assign edit_addr = {edit_slot, BEAT_W'(0)};
+
+  always_ff @(posedge clk) begin
+    wr_data_q   <= wr_data;
+    edit_data_q <= edit_data;
+  end
 
   for (genvar b = 0; b < BANKS; b++) begin : g_bank
     logic [N-1:0]      wr_req, rd_req;
     logic [N-1:0]      bank_wr_q;
     logic [WORD_W-1:0] waddr, waddr_q, raddr;
     logic [511:0]      wdata;
+    logic              edit_now, edit_now_q;
+
+    assign edit_now = edit_wr && bank(edit_addr) == BANK_W'(b);
 
     for (genvar i = 0; i < N; i++) begin : g_req
-      assign wr_req[i] = wr[i] && wr_bank[i][b];
+      assign wr_req[i] = wr[i] && wr_bank[i][b] && !edit_now;
       assign rd_req[i] = rd[i] && bank(rd_addr[i]) == BANK_W'(b);
     end
 
@@ -230,8 +243,8 @@ module dpu0_esw
     );
 
     always_comb begin
-      waddr = '0;
-      wdata = '0;
+      waddr = {WORD_W{edit_now}} & word(edit_addr);
+      wdata = {512{edit_now_q}} & edit_data_q;
       raddr = '0;
       for (int i = 0; i < N; i++) begin
         waddr |= {WORD_W{bank_wr[b][i]}} & word(wr_addr[i]);
@@ -243,6 +256,7 @@ module dpu0_esw
     always_ff @(posedge clk) begin
       bank_wr_q <= bank_wr[b] & {N{ecpf_rst_n}};
       waddr_q   <= waddr;
+      edit_now_q <= edit_now && ecpf_rst_n;
     end
 
     sdpram #(
@@ -250,7 +264,7 @@ module dpu0_esw
         .W    (512)
     ) u_buf (
         .clk,
-        .we   (bank_wr_q != '0),
+        .we   (bank_wr_q != '0 || edit_now_q),
         .waddr(waddr_q),
         .wdata,
         .re   (bank_rd[b] != '0),
@@ -315,6 +329,9 @@ module dpu0_esw
       .head      (ch),
       .packet_out(classified[CPU]),
       .drop      ((classified & frame_drop) != '0),
+      .edit_wr,
+      .edit_slot,
+      .edit_data,
       .dest_valid(routing),
       .dest_desc (d),
       .dest,

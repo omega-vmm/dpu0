@@ -7,8 +7,9 @@
 // is dropped.
 //
 // So a frame may be classified before its last beats are written, but not read:
-// they wait for two grants at most, each of the N sources' turns, and the
-// classifier takes longer (dpu0_esw asserts it).
+// they wait for two grants at most, each of the N sources' turns and what
+// edited frames take of the port, and the classifier takes longer (dpu0_esw
+// asserts it).
 //
 // A slot is the source's from its grant until its frame is classified,
 // whatever the source does: an abort, the source's reset, drops the frame

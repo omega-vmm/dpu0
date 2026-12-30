@@ -17,7 +17,8 @@
 // set and del write the other, which commit puts in use from the next cycle's
 // frame on, so that no frame sees a program half written. The rows of the one
 // commit takes out are not to be written until the frames before it are
-// through. prog is the program a frame kept to. From reset, that in use is default_row's: Ethernet, then IPv4 and
+// through. prog is the program a frame kept to, and
+// layers where the headers are that its rows marked. From reset, that in use is default_row's: Ethernet, then IPv4 and
 // TCP or UDP, or ARP. Its tcp_ctl marks a TCP segment with SYN, FIN or RST
 // set, or too short for its flags: one that conntrack must see.
 module dpu0_parser
@@ -40,7 +41,8 @@ module dpu0_parser
     input  logic [2:0]       vport,
     output logic [KEY_W-1:0] key,
     output logic             tcp_ctl,
-    output logic             prog
+    output logic             prog,
+    output layers_t          layers
 );
 
   // The states of the program from reset, and the bytes each matches, the
@@ -65,11 +67,13 @@ module dpu0_parser
       end
       3, 4, 5, 6, 7, 8, 9: begin
         r.state     = IPV4;
+        r.mark      = 2'd1;
         r.fields[0] = field(5'd9, KEY_AW'(KEY_IP_PROTO), 6'd1);
         r.fields[1] = field(5'd12, KEY_AW'(KEY_IP_SRC), 6'd4);
         r.fields[2] = field(5'd16, KEY_AW'(KEY_IP_DST), 6'd4);
       end
       10, 11, 12: begin
+        r.mark      = 2'd2;
         r.fields[0] = field(5'd0, KEY_AW'(KEY_SRC_PORT), 6'd2);
         r.fields[1] = field(5'd2, KEY_AW'(KEY_DST_PORT), 6'd2);
       end
@@ -187,6 +191,8 @@ module dpu0_parser
     logic [6:0]              left;
     logic [KEY_LEN-1:0][7:0] key;
     logic                    slow;
+    logic [5:0]              at;
+    layers_t                 layers;
   } step_t;
 
   step_t at[PARSE_STEPS+1];
@@ -205,6 +211,7 @@ module dpu0_parser
     at[0].prog = in_use_q;
     at[0].sel  = in_sel_q;
     at[0].head = head;
+    at[0].layers[0].valid = 1'b1;
     at[0].left = len > LEN_W'(BEAT) ? 7'(BEAT) : 7'(len);
   end
 
@@ -274,6 +281,7 @@ module dpu0_parser
       d_q.state <= r.next;
       d_q.sel   <= r.sel;
       d_q.slow  <= c_q.slow || r.slow;
+      if (r.valid && r.mark != '0) d_q.layers[r.mark] <= '{valid: 1'b1, at: c_q.at};
       by_q      <= by;
       take_q    <= take;
       from_q    <= from;
@@ -283,6 +291,7 @@ module dpu0_parser
     always_comb begin
       n      = d_q;
       n.head = d_q.head >> {by_q, 3'b000};
+      n.at   = d_q.at + 6'(by_q);
       n.left = d_q.left > by_q ? d_q.left - by_q : 7'd0;
       for (int k = 0; k < KEY_LEN; k++) if (take_q[k]) n.key[k] = d_q.head[{1'b0, from_q[k]}];
       n.key[KEY_FLAGS]  = d_q.key[KEY_FLAGS] | flags_q[7:0];
@@ -301,6 +310,7 @@ module dpu0_parser
   end
   assign tcp_ctl = at[PARSE_STEPS].slow;
   assign prog    = at[PARSE_STEPS].prog;
+  assign layers  = at[PARSE_STEPS].layers;
 
   if (KEY_LEN != 32 && KEY_LEN != 64 && KEY_LEN != 128) begin : g_check_key
     $error("KEY_BYTES is %0d, not 32, 64 or 128", KEY_LEN);

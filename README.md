@@ -41,6 +41,7 @@ are forwarded, replicated, dropped and counted in hardware.
 | [`rtl/dpu0_classify.sv`](rtl/dpu0_classify.sv) | The classifier, a pipeline of a frame a cycle |
 | [`rtl/dpu0_exact.sv`](rtl/dpu0_exact.sv) | The exact table, connections' too, a hash table in RAM |
 | [`rtl/dpu0_keysets.sv`](rtl/dpu0_keysets.sv) | What of a frame's key it is looked up there by |
+| [`rtl/dpu0_edit.sv`](rtl/dpu0_edit.sv) | What is done to the headers of a frame forwarded |
 | [`rtl/dpu0_counters.sv`](rtl/dpu0_counters.sv) | The rules' and connections' counters |
 | [`rtl/dpu0_tally.sv`](rtl/dpu0_tally.sv) | Half of each counter, in RAM |
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
@@ -84,8 +85,15 @@ p4/dpu0-p4ctl p4/switch.json count mac vlan.vid=7 eth.dst=02:00:00:00:00:0a
 A frame goes through up to three tables: a ternary one, one of exact matches,
 and another ternary one. Their actions forward it to a port or drop it, or go
 on to the next table, and a frame that none does either to takes the slow
-path. What the chip has no way to do, dpu0-p4c refuses, with the reason. Headers
-are not rewritten yet, and the egress and deparser are to do nothing.
+path. What the chip has no way to do, dpu0-p4c refuses, with the reason.
+
+An action that forwards may rewrite headers, as [`p4/router.p4`](p4/router.p4)
+does: whole bytes, to a parameter, a constant or other headers' bytes, or a byte
+with a constant added, as a TTL is less one. The chip does it by one of `EDITS`
+edits ([`rtl/dpu0_edit.sv`](rtl/dpu0_edit.sv)), each up to 4 runs of bytes and
+24 bytes of data, which entries that rewrite alike share. It makes up IPv4's
+checksum for what it writes, but not UDP's or TCP's, so NAT is not to be had
+yet. No header is added or taken off, and the egress is to do nothing.
 
 The driver's own rules, Open vSwitch's, are for the program from reset, so it
 has either them or a P4 program, and its next probe puts the first back.
@@ -101,6 +109,7 @@ has either them or a P4 program, and its next probe puts the first back.
 | Rules | 16 | 64 |
 | Entries in the exact table, one a connection's direction | 1,024 | 32,768 |
 | Bytes of a match there | 16 | 40 |
+| Edits of a frame's headers | 64 | 1,024 |
 | Frames a queue holds | 8 | 32 |
 | Packet buffer, 2 KiB slots | 128 | 256 |
 | Parser's rows, and its steps | 32, 4 | 32, 4 |
@@ -126,18 +135,19 @@ in the typical corner:
 | --- | --- |
 | Exact table | 487 |
 | Its keysets | 598 |
-| Classifier and counters | 701 |
-| Flow table | 717 |
+| Classifier and counters | 709 |
 | virtio-net, the host's | 725 |
-| Parser | 837 |
-| eSwitch's buffers and queues | 898 |
+| Flow table | 781 |
+| Editor | 798 |
+| Parser | 822 |
+| eSwitch's buffers and queues | 877 |
 | Virtqueue engine, the host's | 905 |
 
 So the eSwitch is within 1 GHz, its parser and buffers by less than the 10% or
 so that chance moves these, and the virtqueue engine is 5 ps over. In the slow
-corner only the exact table is, by 681 ps: the buffers take 1,412, the
-virtqueue engine 1,401, the parser 1,293, virtio-net 1,150, the classifier
-1,091, the flow table 1,075 and the keysets 905.
+corner only the exact table is, by 681 ps: the virtqueue engine takes 1,401,
+the buffers 1,378, the parser 1,273, the editor 1,228, the flow table 1,173,
+virtio-net 1,150, the classifier 1,104 and the keysets 905.
 Wires' true lengths and paths between blocks are not in these.
 
 ## License

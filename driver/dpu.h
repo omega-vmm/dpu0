@@ -110,6 +110,7 @@
 #define DPU_CLASS_EXACT 1
 #define DPU_CLASS_PARSER 2
 #define DPU_CLASS_KEYSET 3
+#define DPU_CLASS_EDIT 4
 #define DPU_SET 0
 #define DPU_DEL 1
 #define DPU_READ 2
@@ -122,11 +123,16 @@
 struct dpu_cmd {
 	u8 class;
 	u8 command;
+	/* Or that of an edit, for an entry's SET in the exact table. */
 	__le16 entry;
 	u8 action;
-	/* ACTION_CT's chain, or a connection's KEY_CT, ACTION_NEXT's. */
+	/* ACTION_CT's chain, or a connection's KEY_CT, ACTION_NEXT's; or the
+	 * low half of a rule's edit, ACTION_FORWARD's.
+	 */
 	u8 chain;
-	/* ACTION_FORWARD's vports, or ACTION_CT's or a connection's zone. */
+	/* ACTION_FORWARD's vports and, above them, its edit's high half; or
+	 * ACTION_CT's or a connection's zone.
+	 */
 	__le16 vports;
 	/* The key, and then a rule's mask, each the eSwitch's key_len bytes;
 	 * or a connection's struct dpu_tuple, and zeros to its exact_len.
@@ -150,12 +156,15 @@ struct dpu_tuple {
  * exact table's match and the parser's steps it takes, and the first header's
  * sel. After it are its rows, each as a row's command has it after its head;
  * keysets 1 and on, each exact_len of the key's bytes and then as many masks;
- * and its nrules own rules, each its action's 4 bytes, its key and its mask.
+ * and its nrules own rules, each its action's 4 bytes, its edit, its key and its
+ * mask.
  */
 #define DPU_PROGRAM_MAGIC "DPU0"
-#define DPU_PROGRAM_VERSION 2
+#define DPU_PROGRAM_VERSION 3
 #define DPU_ROW_LEN 32
 #define DPU_NAME_LEN 32
+/* An edit, as its command has it after its head: zeros are none. */
+#define DPU_EDIT_LEN 44
 
 struct dpu_program {
 	u8 magic[4];
@@ -174,7 +183,8 @@ struct dpu_program {
  * the P4 program's to put in or, of the same cookie, to change, or to take
  * out. A cookie is the writer's, and not 0. A rule, of the flow table, goes
  * after those of a lower prio, and its head, key and mask are its command's;
- * and an entry in the exact table has its value for a key.
+ * and an entry in the exact table has its value for a key. One that forwards
+ * may have an edit, for which the driver finds a place.
  */
 #define DPU_P4_SET 0
 #define DPU_P4_DEL 1
@@ -188,6 +198,7 @@ struct dpu_p4_write {
 	u8 head[4];
 	u8 key[DPU_KEY_MAX];
 	u8 mask[DPU_KEY_MAX];
+	u8 edit[DPU_EDIT_LEN];
 } __packed;
 
 /* And what is read there: each place of the flow table and then of the exact
@@ -291,6 +302,8 @@ struct dpu_rule {
 	u8 action;
 	u8 chain;
 	u16 vports;
+	/* A P4 entry's, or 0; chain and vports have it too. */
+	u16 edit;
 	/* The zone a ct rule binds the eSwitch to. */
 	struct dpu_ct_zone *zone;
 	u64 carried_packets;
@@ -314,9 +327,17 @@ struct dpu_conn {
 	bool used;
 	unsigned long cookie;
 	struct dpu_ct_zone *zone;
+	/* A P4 entry's, or 0. */
+	u16 edit;
 	u64 reported_packets;
 	u64 reported_bytes;
 	u64 lastused;
+};
+
+/* An edit in the eSwitch, and how many entries have it. */
+struct dpu_edit {
+	u32 refs;
+	u8 data[DPU_EDIT_LEN];
 };
 
 struct dpu {
@@ -340,6 +361,8 @@ struct dpu {
 	struct dpu_rule *rules;
 	u16 nconns;
 	struct dpu_conn *conns;
+	u16 nedits;
+	struct dpu_edit *edits;
 	/* The P4 program loaded, if any: from the eSwitch's reset, it has that
 	 * of flower's key. The rules and connections are then its entries.
 	 */

@@ -12,7 +12,9 @@
 // whose entries are connections: a frame whose connection is not there, or a
 // TCP segment conntrack must see (tcp_ctl), goes to the CPU port. So does one
 // whose second rule is exact again. A packet-out goes to its vport, or
-// nowhere.
+// nowhere. One that a rule or an entry forwards has its headers edited
+// (dpu0_edit) as that says, over its first beat in the packet buffer, by the
+// time it has its destinations.
 //
 // By stage, S_* what is known in it:
 //   S_IN     the frame                S_KEY    its key, PARSE_STEPS steps after
@@ -25,7 +27,8 @@
 // at a time, and so comes between those before it and those after. It
 // writes the parser's program and keysets in S_IN, the flow table in S_KEY,
 // and the exact table in S_CONN, where the place of a match to set is known,
-// and reads or clears the counters in S_AGAIN. A reset of the tables drops it.
+// and an edit, or reads or clears the counters, in S_AGAIN. A reset of the
+// tables drops it.
 module dpu0_classify
   import dpu0_pkg::*;
 #(
@@ -44,6 +47,12 @@ module dpu0_classify
     input  logic                         packet_out,
     input  logic                         drop,
 
+    // Its first beat, if it is edited, to write over that in the buffer, the
+    // cycle before its destinations.
+    output logic                         edit_wr,
+    output logic [SLOT_W-1:0]            edit_slot,
+    output logic [511:0]                 edit_data,
+
     // Its destinations: vport v in bit v, and the CPU port in bit VPORTS.
     output logic                         dest_valid,
     output desc_t                        dest_desc,
@@ -61,7 +70,7 @@ module dpu0_classify
 );
 
   localparam int S_IN = 0, S_KEY = S_IN + PARSE_CYCLES * PARSE_STEPS, S_RULE = S_KEY + 2,
-                 S_PICK = S_RULE + 2, S_CONN = S_PICK + 4, S_AGAIN = S_CONN + 2, S_DEST = S_AGAIN + 1;
+                 S_PICK = S_RULE + 2, S_CONN = S_PICK + 4, S_AGAIN = S_CONN + 2, S_DEST = S_AGAIN + EDIT_STAGES + 1;
   // A command's counters are read, then those that are its taken, and then
   // their sums known, each half in a cycle.
   localparam int S_COUNTS = S_AGAIN + 6, S_DONE = S_COUNTS + 3;
@@ -96,6 +105,7 @@ module dpu0_classify
     logic              hit;
     logic              on;
     logic [7:0]        vports;
+    logic [EDIT_W-1:0] edit;
     logic              room;
     logic [CONN_W-1:0] place;
   } found_t;
@@ -106,8 +116,10 @@ module dpu0_classify
   logic [511:0]    head_q;
   key_t            key_q  [S_KEY+1:S_CONN];
   key_t            parsed;
+  layers_t         layers;
   rule_t           rule_q [S_RULE+1:S_AGAIN];
   found_t          found_q[S_CONN+1:S_AGAIN];
+  layers_t         layers_q[S_KEY+1:S_AGAIN];
 
   // The command under way, from when it goes in until its result.
   cmd_t c_q;
@@ -122,8 +134,8 @@ module dpu0_classify
       .rst    (table_rst),
       .commit (start && cmd.parser && cmd.op == OP_COMMIT),
       .sel    (cmd.sel),
-      .set    (cmd_q[S_IN] && c_q.parser && !c_q.keyset && c_q.op == OP_SET),
-      .del    (cmd_q[S_IN] && c_q.parser && !c_q.keyset && c_q.op == OP_DEL),
+      .set    (cmd_q[S_IN] && c_q.parser && !c_q.keyset && !c_q.edit && c_q.op == OP_SET),
+      .del    (cmd_q[S_IN] && c_q.parser && !c_q.keyset && !c_q.edit && c_q.op == OP_DEL),
       .entry  (c_q.entry[$clog2(PARSE_ROWS)-1:0]),
       .row    (c_q.row),
       .head   (head_q),
@@ -131,7 +143,8 @@ module dpu0_classify
       .vport  (frame_q[S_KEY].desc.vport),
       .key    (parsed.key),
       .tcp_ctl(parsed.tcp_ctl),
-      .prog   (parsed.prog)
+      .prog   (parsed.prog),
+      .layers (layers)
   );
 
   // S_KEY to S_RULE, and S_CONN to S_AGAIN.
@@ -225,6 +238,7 @@ module dpu0_classify
     found.hit    = exact && may && exact_hit;
     found.on     = exact && (exact_hit ? may && exact_result.on : !rule_q[S_CONN].action.ct);
     found.vports = exact_result.data;
+    found.edit   = exact_result.edit;
     found.room   = exact_room;
     found.place  = cmd_q[S_CONN] ? c_place : exact_place;
   end
@@ -234,26 +248,53 @@ module dpu0_classify
   rule_t           first;
   found_t          went;
   logic [VPORTS:0] to;
+  logic [EDIT_W-1:0] edit;
 
   assign f     = frame_q[S_AGAIN];
   assign first = rule_q[S_AGAIN];
   assign went  = found_q[S_AGAIN];
 
   always_comb begin
-    to = '0;
+    to   = '0;
+    edit = '0;
     if (f.packet_out) begin
       for (int v = 0; v < VPORTS; v++) to[v] = !f.drop && f.desc.vport == 3'(v);
     end else if (first.hit && !first.action.exact) begin
       to[VPORTS-1:0] = first.action.vports[VPORTS-1:0];
+      edit           = first.action.edit;
     end else if (went.hit && !went.on) begin
       to[VPORTS-1:0] = went.vports[VPORTS-1:0];
+      edit           = went.edit;
     end else if (went.on && again.hit && !again.action.exact) begin
       to[VPORTS-1:0] = again.action.vports[VPORTS-1:0];
+      edit           = again.action.edit;
     end else begin
       to[VPORTS] = 1'b1;
     end
   end
 
+  logic [S_DEST:S_AGAIN+1][VPORTS:0] to_q;
+
+  dpu0_edit u_edit (
+      .clk,
+      .rst_n,
+      .set      (cmd_q[S_AGAIN] && c_q.edit && c_q.op == OP_SET),
+      .del      (cmd_q[S_AGAIN] && c_q.edit && c_q.op == OP_DEL),
+      .entry    (c_q.entry[EDIT_W-1:0]),
+      .set_edit (c_q.edits),
+      .keep     (valid_q[S_IN]),
+      .keep_slot(frame_q[S_IN].desc.slot),
+      .head     (head_q),
+      .go       (valid_q[S_AGAIN]),
+      .go_edit  (edit),
+      .go_slot  (f.desc.slot),
+      .go_layers(layers_q[S_AGAIN]),
+      .wr       (edit_wr),
+      .wr_slot  (edit_slot),
+      .wr_data  (edit_data)
+  );
+
+  assign dest       = to_q[S_DEST];
   assign dest_valid = valid_q[S_DEST];
   assign dest_desc  = frame_q[S_DEST].desc;
 
@@ -353,7 +394,9 @@ module dpu0_classify
     key_q[S_KEY+1]   <= parsed;
     rule_q[S_RULE+1] <= rule;
     found_q[S_CONN+1] <= found;
-    dest             <= to;
+    to_q             <= {to_q[S_DEST-1:S_AGAIN+1], to};
+    layers_q[S_KEY+1] <= layers;
+    for (int s = S_KEY + 2; s <= S_AGAIN; s++) layers_q[s] <= layers_q[s-1];
     for (int s = 1; s <= S_DEST; s++) frame_q[s] <= frame_q[s-1];
     for (int s = S_KEY + 2; s <= S_CONN; s++) key_q[s] <= key_q[s-1];
     for (int s = S_RULE + 2; s <= S_AGAIN; s++) rule_q[s] <= rule_q[s-1];

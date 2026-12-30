@@ -29,7 +29,7 @@ from dpu0_tables import Error
 DEVICES = Path("/sys/bus/pci/devices")
 # struct dpu_p4_write and struct dpu_p4_read of driver/dpu.h.
 KEY_MAX = 128
-WRITE = struct.Struct(f"<BBHIQ4s{KEY_MAX}s{KEY_MAX}s")
+WRITE = struct.Struct(f"<BBHIQ4s{KEY_MAX}s{KEY_MAX}s{dpu0_tables.EDIT_LEN}s")
 READ = struct.Struct("<QQQQ")
 SET, DEL = 0, 1
 
@@ -53,7 +53,7 @@ class Program:
             name = dpu0_tables.find(self.tables, table, "table")
             action, a = next(iter(self.tables[name]["actions"].items()))
             params = [0] * len(a["params"])
-        kind, order, head, bits = dpu0_tables.entry(
+        kind, order, head, bits, edit = dpu0_tables.entry(
             self.tables, table, match, action, params, priority)
         exact = kind == "exact"
         key = bytes(bits.get(b, (0, 0))[0] for b in range(KEY_MAX))
@@ -62,7 +62,7 @@ class Program:
         of = struct.pack("<BI", exact, order) + (bytes(head[2:]) if exact else b"") + key + mask
         cookie = int.from_bytes(hashlib.sha256(of).digest()[:8], "little") | 1
         if op is not None:
-            data = WRITE.pack(op, exact, 0, order, cookie, bytes(head), key, mask)
+            data = WRITE.pack(op, exact, 0, order, cookie, bytes(head), key, mask, edit)
             fd = os.open(self.path, os.O_WRONLY)
             try:
                 os.write(fd, data)

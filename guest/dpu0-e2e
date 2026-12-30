@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """dpu0-e2e SIDE: dpu0 from each side, `host` or `ecpf`; then, by a P4 program,
-`p4-host` or `p4-ecpf`.
+`p4-host` or `p4-ecpf`, and by another, `route-host` or `route-ecpf`.
 
 The DPU's OS, Ubuntu on link ecpf, has the eSwitch manager's driver, dpu,
 make a representor of each vport, names them as NVIDIA's DPU OS does, and
@@ -26,7 +26,11 @@ The host's PF reaches the machine's tap through it, and its VFs come up.
 By p4/switch.p4, there is no OVS: this has its table of MAC addresses learn
 the host's and the machine's from the frames that take the slow path, by
 p4/dpu0-p4ctl, and passes those on itself. The host's pings are then to go by
-the entries, in hardware."""
+the entries, in hardware.
+
+By p4/router.p4, the host and the machine are each other's neighbours a hop
+away: their frames are given MAC addresses, and a TTL less one, which the
+replies the host has must show, and each side's kernel checks the checksum."""
 
 import importlib.machinery
 import importlib.util
@@ -51,6 +55,8 @@ MIN_OFFLOADED = PINGS - 2
 
 # The machine's echo, by UDP and TCP, on the host end of the chip's tap.
 ECHO = ("198.18.0.1", 7007)
+# The addresses of the machine and of the host's PF, by their ports.
+ADDRESSES = [ECHO[0], "198.18.0.2"]
 # The host's messages to it by each, a gap in seconds apart, over longer than
 # conntrack takes to offload a connection.
 MESSAGES = 40
@@ -59,6 +65,11 @@ GAP = 0.1
 # established connections must have forwarded in hardware: half, as those
 # before conntrack offloads the connection go by software.
 MIN_TRACKED = MESSAGES
+
+# The pings whose replies are to show that they were routed, and the router's
+# MAC address.
+ROUTED_PINGS = 20
+ROUTER = "02:00:00:00:00:fe"
 
 # The chip's P4 programs, and where the kernel looks for what devlink flashes.
 P4 = Path("/opt/ohm/chip/p4")
@@ -234,9 +245,7 @@ def ecpf():
     rebind(dev, "dpu")
     expect("driver after its rules", driver(dev), "dpu")
     p4_program(dev)
-    if int(attr(Path("/proc/sys/kernel/tainted"))) & TAINTS:
-        raise Failure("the kernel warned:\n" + output("dmesg"))
-    say("ok no kernel warning")
+    no_warning()
 
 
 def p4_program(dev):
@@ -284,7 +293,10 @@ def p4_host():
     run("e2e-guest", "virtio-net")
 
 
-def p4_ecpf():
+def p4_load(name):
+    """Loads P4 program `name`: the device, and the names of the uplink's
+    representor and the host's PF's, which are ports 0 and 1, and the program
+    to put entries in."""
     dev = find("0x1234", "0x0d01")
     rebind(dev, "dpu")
     run("udevadm", "settle")
@@ -293,18 +305,21 @@ def p4_ecpf():
         run("ip", "link", "set", ifc.name, "up")
         reps[bluefield_name(attr(ifc / "phys_port_name"))] = ifc.name
     FIRMWARE.mkdir(parents=True, exist_ok=True)
-    (FIRMWARE / "switch.p4b").write_bytes((P4 / "switch.p4b").read_bytes())
-    run("devlink", "dev", "flash", f"pci/{dev.name}", "file", "switch.p4b")
+    (FIRMWARE / f"{name}.p4b").write_bytes((P4 / f"{name}.p4b").read_bytes())
+    run("devlink", "dev", "flash", f"pci/{dev.name}", "file", f"{name}.p4b")
     loader = importlib.machinery.SourceFileLoader("p4ctl", str(P4 / "dpu0-p4ctl"))
     p4ctl = importlib.util.module_from_spec(importlib.util.spec_from_loader("p4ctl", loader))
     loader.exec_module(p4ctl)
-    program = p4ctl.Program(P4 / "switch.json", dev / "p4_entries")
+    program = p4ctl.Program(P4 / f"{name}.json", dev / "p4_entries")
+    return dev, [reps["p0"], reps["pf0hpf"]], program
 
-    # The uplink is port 0, and the host's PF 1.
+
+def learn_until_done(reps, install):
+    """Learns by `install` (learn) until the host is done: each MAC address
+    learned, and its port."""
     learned, failed = {}, []
     done = threading.Event()
-    learner = threading.Thread(
-        target=learn, args=(program, [reps["p0"], reps["pf0hpf"]], learned, failed, done))
+    learner = threading.Thread(target=learn, args=(install, reps, learned, failed, done))
     learner.start()
     try:
         say("step ready")
@@ -314,12 +329,77 @@ def p4_ecpf():
         learner.join()
     ensure(not failed, f"learning: {failed}")
     ensure(set(learned.values()) == {0, 1}, f"learned {learned}")
+    return learned
+
+
+def seen_by(reps):
+    """How many frames took the slow path, for a check that fails."""
+    frames = [attr(Path("/sys/class/net") / ifc / "statistics/rx_packets") for ifc in reps]
+    return f"{frames[0]} and {frames[1]} frames took the slow path"
+
+
+def no_warning():
+    if int(attr(Path("/proc/sys/kernel/tainted"))) & TAINTS:
+        raise Failure("the kernel warned:\n" + output("dmesg"))
+    say("ok no kernel warning")
+
+
+def route_host():
+    """The pings of the host's PF, and more whose replies' TTL is seen."""
+    p4_host()
+    replies = output("ping", "-c", str(ROUTED_PINGS), "-i", "0.05", "-W", "1", ECHO[0])
+    ttls = re.findall(r"ttl=(\d+)", replies)
+    ensure(ttls == ["63"] * ROUTED_PINGS, f"replies of TTL {ttls}, not {ROUTED_PINGS} of 63")
+    say(f"ok {ROUTED_PINGS} replies were routed, their TTL 63")
+
+
+def route_ecpf():
+    dev, reps, program = p4_load("router")
+    # What is to run out of TTL, or is none of IPv4's, takes the slow path.
+    program.set("filter", {"ipv4.isValid()": 1, "ipv4.ttl": ("0", "0xfe")}, "to_slow_path", priority=1)
+    match = [{"ipv4.isValid()": 1, "ipv4.dst": address} for address in ADDRESSES]
+
+    def install(learned):
+        for mac, port in learned.items():
+            program.set("neighbour", match[port], "next_hop", [port, ROUTER, mac])
+
+    learned = learn_until_done(reps, install)
+    for port, to in enumerate(["the uplink", "the host's PF"]):
+        frames = program.count("neighbour", match[port])[0]
+        what = f"the P4 router forwarded {frames} frames to {to}"
+        ensure(frames >= MIN_OFFLOADED + ROUTED_PINGS, 
+               f"{what}, not {MIN_OFFLOADED + ROUTED_PINGS}: learned {learned}, {seen_by(reps)}")
+        say(f"ok {what}")
+    # By a route instead, whose edit is a neighbour's until that goes.
+    for mac, port in learned.items():
+        program.set("route", {"ipv4.isValid()": 1, "ipv4.dst": (f"10.{port}.0.0", "16")},
+                    "next_hop", [port, ROUTER, mac])
+        program.delete("neighbour", match[port])
+    expect("entries", len(program.counts()), 1 + len(learned))
+    # More edits than the chip has, of which each entry gone gives its up.
+    for i in range(1, 1 << 11):
+        program.set("neighbour", match[0], "next_hop", [0, ROUTER, f"02:00:00:01:{i >> 8:02x}:{i & 255:02x}"])
+    say("ok an entry's edits are given up as it is changed")
+    rebind(dev, "dpu")
+    expect("driver after a P4 router", driver(dev), "dpu")
+    no_warning()
+
+
+def p4_ecpf():
+    dev, reps, program = p4_load("switch")
+
+    def install(learned):
+        for mac, port in learned.items():
+            program.set("mac", {"vlan.vid": 0, "eth.dst": mac}, "forward", [port])
+
+    learned = learn_until_done(reps, install)
     counts = {port: 0 for port in range(2)}
     for mac, port in learned.items():
         counts[port] += program.count("mac", {"vlan.vid": 0, "eth.dst": mac})[0]
     for port, to in enumerate(["the uplink", "the host's PF"]):
         what = f"the P4 table of MAC addresses forwarded {counts[port]} frames to {to}"
-        ensure(counts[port] >= MIN_OFFLOADED, f"{what}, not {MIN_OFFLOADED}")
+        ensure(counts[port] >= MIN_OFFLOADED,
+               f"{what}, not {MIN_OFFLOADED}: learned {learned}, {seen_by(reps)}")
         say(f"ok {what}")
 
     # An entry of the access list goes before it, and one gone is no more.
@@ -339,16 +419,15 @@ def p4_ecpf():
     program.set("group", {"meta.group": 3}, "forward", [1])
     rebind(dev, "dpu")
     expect("driver after a P4 program", driver(dev), "dpu")
-    if int(attr(Path("/proc/sys/kernel/tainted"))) & TAINTS:
-        raise Failure("the kernel warned:\n" + output("dmesg"))
-    say("ok no kernel warning")
+    no_warning()
 
 
-def learn(program, reps, learned, failed, done):
+def learn(install, reps, learned, failed, done):
     """Until `done`, passes each frame from one of `reps` out of the other, and
-    has its source in `learned`, by its port. They go in the table of MAC
-    addresses once each port has one: a frame to an address there is not seen
-    here, and nor would its source be."""
+    has the MAC addresses of the machine and the host in `learned`, by their
+    ports. `install` puts them in a table once it has both: a frame to one
+    there is not seen here, and nor would its source be. It does so once, as an
+    entry set again counts from 0, and for no other address that is seen."""
     ports = []
     for ifc in reps:
         s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
@@ -361,11 +440,12 @@ def learn(program, reps, learned, failed, done):
             for s in select.select(ports, [], [], 0.1)[0]:
                 frame, port = s.recv(2048), ports.index(s)
                 mac = frame[6:12].hex(":")
-                if mac not in learned and not frame[6] & 1:
+                # The sender's IPv4 address, of ARP or of IPv4 itself.
+                at = {b"\x08\x06": 28, b"\x08\x00": 26}.get(frame[12:14])
+                if at and frame[at : at + 4] == socket.inet_aton(ADDRESSES[port]) and port not in learned.values():
                     learned[mac] = port
                     if set(learned.values()) == {0, 1}:
-                        for m, p in learned.items():
-                            program.set("mac", {"vlan.vid": 0, "eth.dst": m}, "forward", [p])
+                        install(learned)
                 ports[1 - port].send(frame)
     except Exception as e:
         failed.append(e)
@@ -409,7 +489,8 @@ def tracked(rep, proto):
 
 
 try:
-    {"host": host, "ecpf": ecpf, "p4-host": p4_host, "p4-ecpf": p4_ecpf}[sys.argv[1]]()
+    {"host": host, "ecpf": ecpf, "p4-host": p4_host, "p4-ecpf": p4_ecpf,
+     "route-host": route_host, "route-ecpf": route_ecpf}[sys.argv[1]]()
 except (Failure, OSError, ValueError, subprocess.CalledProcessError) as e:
     say(f"FAIL: {e}")
     sys.exit(1)

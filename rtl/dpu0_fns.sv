@@ -72,6 +72,7 @@ module dpu0_fns
       assign hwif_in.KEY.BYTES.next       = 16'(KEY_LEN);
       assign hwif_in.EXACT.BYTES.next     = 16'(EXACT_LEN);
       assign hwif_in.EXACT.KEYSETS.next   = 16'(KEYSETS);
+      assign hwif_in.EDITS.EDITS.next     = 16'(EDITS);
     end else begin : g_host
       `VIRTIO_PCI_REGS(dpu0_regs, f);
     end
