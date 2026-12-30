@@ -28,6 +28,8 @@ CHAINS = 4
 READS = 4
 TX_BEATS = 64
 RX_FRAMES = 2
+# A frame's key: its bytes, 32, 64 or 128. The driver's rules take 32.
+KEY_BYTES = 32
 # The parser's program: its rows, and the headers deep it goes.
 PARSE_ROWS = 32
 PARSE_STEPS = 4
@@ -46,6 +48,7 @@ CHAINS = 128
 READS = 64
 TX_BEATS = 1024
 RX_FRAMES = 4
+KEY_BYTES = 64
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [chip.pcie]

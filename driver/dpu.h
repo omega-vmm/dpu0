@@ -79,8 +79,11 @@
 
 #define REG(field) offsetof(dpu0_ecpf_regs_t, field)
 
-/* A frame's key, as the eSwitch parses it (dpu0_pkg). */
+/* A frame's key, as the eSwitch parses it (dpu0_pkg): the first KEY_LEN of
+ * its bytes, the rest zero. The eSwitch says how many it has, key_len.
+ */
 #define KEY_LEN 32
+#define DPU_KEY_MAX 128
 #define KEY_VPORT 0
 #define KEY_FLAGS 1
 #define KEY_IPV4 BIT(0)
@@ -122,12 +125,12 @@ struct dpu_cmd {
 	u8 chain;
 	/* ACTION_FORWARD's vports, or ACTION_CT's or a connection's zone. */
 	__le16 vports;
-	u8 key[KEY_LEN];
-	u8 mask[KEY_LEN];
+	/* The key, and then a rule's mask, each the eSwitch's key_len bytes. */
+	u8 match[2 * DPU_KEY_MAX];
 } __packed;
 
 #define DPU_CMD_HEAD offsetof(struct dpu_cmd, action)
-#define DPU_CONN_LEN offsetof(struct dpu_cmd, mask)
+#define DPU_CMD_MATCH offsetof(struct dpu_cmd, match)
 
 struct dpu_counters {
 	__le64 packets;
@@ -263,6 +266,7 @@ struct dpu {
 	struct dpu_port **ports;
 	/* The tables' entries and the controlq, under table_lock. */
 	struct mutex table_lock;
+	u16 key_len;
 	u16 entries;
 	struct dpu_rule *rules;
 	u16 nconns;

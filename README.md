@@ -57,9 +57,10 @@ of its steps, against the state it is in and four bytes of the header it is
 at, which put fields in the flow table's key. From reset it has the one that
 the driver's rules are for. Commands on the controlq write another and swap
 it in between two frames ([`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) has their
-layout). It sees a frame's first 64 bytes, and fills a key of 32. The rest of
-a P4 pipeline, its tables, its actions and a compiler, is still to come, and
-the driver does not load programs yet.
+layout). It sees a frame's first 64 bytes, and fills a key of `KEY_BYTES`: 32,
+64 or 128, of which the driver's rules take 32. The rest of a P4 pipeline, its
+tables, its actions and a compiler, is still to come, and the driver does not
+load programs yet.
 
 ## Its size
 
@@ -74,6 +75,7 @@ the driver does not load programs yet.
 | Frames a queue holds | 8 | 32 |
 | Packet buffer, 2 KiB slots | 128 | 256 |
 | Parser's rows, and its steps | 32, 4 | 32, 4 |
+| Bytes of a frame's key | 32 | 64 |
 | Its bandwidth each way, a cycle | 64 bytes | 256 bytes |
 | Descriptors a virtqueue has | 128 | 256 |
 | Chains of one under way at once | 4 | 128 |
@@ -93,17 +95,17 @@ in the typical corner:
 
 | | Longest path, ps |
 | --- | --- |
-| Classifier and counters | 718 |
+| Flow table | 677 |
+| Classifier and counters | 700 |
 | virtio-net, the host's | 725 |
-| Flow table | 772 |
-| Parser | 826 |
-| eSwitch's buffers and queues | 874 |
+| Parser | 837 |
+| eSwitch's buffers and queues | 898 |
 | Virtqueue engine, the host's | 905 |
 
 So the eSwitch is within 1 GHz, its parser and buffers by less than the 10% or
 so that chance moves these, and the virtqueue engine is 5 ps over. In the slow
-corner none is: the virtqueue engine takes 1,401 ps, the buffers 1,326, the
-parser 1,278, the flow table 1,162, virtio-net 1,150 and the classifier 1,118.
+corner none is: the virtqueue engine takes 1,401 ps, the buffers 1,412, the
+parser 1,293, virtio-net 1,150, the classifier 1,079 and the flow table 1,022.
 Wires' true lengths and paths between blocks are not in these.
 
 ## License

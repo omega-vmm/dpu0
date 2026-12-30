@@ -41,8 +41,11 @@ package dpu0_pkg;
   // and in one after a connection's (dpu0_ct), its chain and CT_TRK, CT_EST,
   // and CT_RPL if the frame is its reply's, as tc flower's ct_state has
   // them.
-  localparam int KEY_LEN = 32;
+  //
+  // It is KEY_BYTES long: past byte 31, a program's own, and zero from reset.
+  localparam int KEY_LEN = dpu0_params_pkg::KEY_BYTES;
   localparam int KEY_W   = 8 * KEY_LEN;
+  localparam int KEY_AW  = $clog2(KEY_LEN);  // a byte of it
 
   localparam int KEY_VPORT = 0, KEY_FLAGS = 1, KEY_DST_MAC = 2, KEY_SRC_MAC = 8,
                  KEY_ETHERTYPE = 14, KEY_IP_PROTO = 16, KEY_CHAIN = 17, KEY_CT = 18,
@@ -129,13 +132,13 @@ package dpu0_pkg;
   // byte `by` past its own number, modulo PARSE_WINDOW. No two of a row's are
   // to have a byte in common.
   typedef struct packed {
-    logic [5:0] upto;
-    logic [4:0] dst;
-    logic [4:0] by;
+    logic [KEY_AW:0]   upto;
+    logic [KEY_AW-1:0] dst;
+    logic [4:0]        by;
   } field_t;
 
-  function automatic field_t field(logic [4:0] src, logic [4:0] dst, logic [5:0] len);
-    return '{upto: 6'(dst) + len, dst: dst, by: src - dst};
+  function automatic field_t field(logic [4:0] src, logic [KEY_AW-1:0] dst, logic [5:0] len);
+    return '{upto: (KEY_AW+1)'(dst) + (KEY_AW+1)'(len), dst: dst, by: src - dst[4:0]};
   endfunction
 
   typedef struct packed {

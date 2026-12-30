@@ -234,6 +234,14 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		err = -ENOMEM;
 		goto err;
 	}
+	dpu->key_len = FIELD_GET(DPU0_ECPF_REGS__KEY__BYTES_bm,
+				 ioread32(dpu->regs + REG(KEY)));
+	if (dpu->key_len < KEY_LEN || dpu->key_len > DPU_KEY_MAX) {
+		dev_err(&pdev->dev, "a key of %u bytes, not %u to %u\n",
+			dpu->key_len, KEY_LEN, DPU_KEY_MAX);
+		err = -EINVAL;
+		goto err;
+	}
 	dpu->entries = FIELD_GET(DPU0_ECPF_REGS__ENTRIES__ENTRIES_bm,
 				 ioread32(dpu->regs + REG(ENTRIES)));
 	dpu->rules = kcalloc(dpu->entries, sizeof(*dpu->rules), GFP_KERNEL);
