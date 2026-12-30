@@ -40,3 +40,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: omega-vmm/ohm/.github/actions/setup@a99c530c667856cd394e43700045d782204c42e4
       - run: ohm --config 400g test --sim
+
+  p4:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 p4/test_p4c.py

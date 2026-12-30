@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""dpu0-p4c PROGRAM.p4: compiles a P4 program's parser for dpu0's.
+
+p4c's BMv2 back end reads the program, for v1model, and this takes its JSON:
+from p4c-bm2-ss if that is on the PATH, or else from P4C's image in Docker. A
+.json PROGRAM is taken as that JSON. Beside the program, or at -o, go
+
+  NAME.p4b  the parser's program, which `devlink dev flash` has the driver
+            load: a header (HEAD) and its rows, each as bytes 4 to 35 of a
+            row's command (rtl/dpu0_ctrl.sv)
+  NAME.key  where a frame's key has each field that the ingress's tables
+            match: the field, the key's byte it starts in, the bit of that,
+            0 the most significant, and its width in bits
+
+A parser's state extracts headers of fixed length, and selects by at most
+four bytes of one of them. The last may be followed by a varbit, skipped, by
+a length in the low half of the header's first byte, as IPv4's options are.
+Only what is matched goes in the key, and a header is in the flags by its
+isValid() if that is. One past a frame's first 64 bytes is as if the frame
+ended before it. What the chip has no way to do is an error, as is a program
+too long for it, by ohm.toml's sizes, or --config's.
+
+The tables, the actions and the deparser are not compiled yet."""
+
+import argparse
+import json
+import struct
+import subprocess
+import sys
+import tomllib
+from collections import namedtuple
+from pathlib import Path
+from shutil import which
+
+P4C = "p4lang/p4c@sha256:902b9000d35e3ebade26b87c33769691ff53c781b605b7b2ec7a62da34bfe17a"
+
+# The parser (rtl/dpu0_pkg.sv): the header's bytes a step sees, those of a
+# frame it has, those it matches, the fields it copies, and its states.
+WINDOW = 32
+BEAT = 64
+SELECTS = 4
+FIELDS = 4
+STATES = 16
+ROW_DONE, ROW_IHL = 1 << 0, 1 << 2
+
+# The key's bytes that are not a program's to use: its vport, chain and
+# connection's state; and its two of flags, of which KEY_L4 is conntrack's.
+KEY_VPORT = 0
+FLAG_BYTES = (1, 19)
+RESERVED = {KEY_VPORT, 17, 18, *FLAG_BYTES}
+FLAGS = [(19, 1 << b) for b in range(8)] + [(1, 1 << b) for b in range(8) if b != 1]
+
+# .p4b's header: magic, version, rows, the key's bytes and the parser's steps
+# it takes, the first header's sel, and the program's name.
+HEAD = struct.Struct("<4sHHHH4s32s")
+MAGIC, VERSION = b"DPU0", 1
+
+DONE = None
+VALID = "$valid$"
+
+
+class Error(Exception):
+    pass
+
+
+Row = namedtuple("Row", "flags state next advance value mask need key_flags sel fields")
+Program = namedtuple("Program", "rows sel steps key_bytes layout")
+# A state of the chip's parser: of `parse`, a P4 state's name, its `piece`,
+# and once its select is decided, the state it goes to.
+At = namedtuple("At", "parse piece decided to")
+# A window's worth of a header: from byte `base` of it, `runs` of its bytes to
+# go in the key, first and past the last.
+Piece = namedtuple("Piece", "header base runs first")
+
+
+def pack(row):
+    fields = [*row.fields, *[(0, 0, 0)] * (FIELDS - len(row.fields))]
+    return bytes(
+        [row.flags, row.state, row.next, row.advance, *row.value, *row.mask, row.need, 0]
+        + [*row.key_flags, *row.sel]
+        + [b for f in fields for b in f]
+    )
+
+
+def image(program, name):
+    head = HEAD.pack(
+        MAGIC, VERSION, len(program.rows), program.key_bytes, program.steps,
+        bytes(program.sel), name.encode()[:31],
+    )
+    return head + b"".join(pack(r) for r in program.rows)
+
+
+def evaluate(e, field):
+    """BMv2 expression `e`, by `field` of a header's and a field's name."""
+    kind, v = e["type"], e["value"]
+    if kind == "expression":
+        if "op" not in v:
+            return evaluate(v, field)
+        left = evaluate(v["left"], field) if v.get("left") else 0
+        right = evaluate(v["right"], field)
+        ops = {
+            "+": lambda: left + right, "-": lambda: left - right, "*": lambda: left * right,
+            "&": lambda: left & right, "|": lambda: left | right, "^": lambda: left ^ right,
+            "<<": lambda: left << right, ">>": lambda: left >> right,
+        }
+        if v["op"] in ops:
+            return ops[v["op"]]()
+    if kind == "hexstr":
+        return int(v, 16)
+    if kind == "field":
+        return field(*v)
+    raise Error(f"an expression of {v.get('op', kind) if isinstance(v, dict) else kind}")
+
+
+def fails(state):
+    """Whether a state is an error first, and so the parser's end, as is that
+    which p4c gives a select without a default."""
+    op = state["parser_ops"][0] if state["parser_ops"] else {"op": None}
+    if op["op"] != "verify":
+        return False
+    v = op["parameters"][0]
+    while isinstance(v, dict):
+        v = v["value"]
+    return v is False
+
+
+class Compiler:
+    def __init__(self, bmv2, key_bytes, rows, steps):
+        self.key_bytes, self.max_rows, self.max_steps = key_bytes, rows, steps
+        types = {t["name"]: t for t in bmv2["header_types"]}
+        self.bits = {}  # a header's fields, each its first bit and width
+        self.length = {}
+        self.most = {}  # a varbit's greatest length
+        for h in bmv2["headers"]:
+            if h["metadata"]:
+                continue
+            at, self.bits[h["name"]] = 0, {}
+            for name, width, *_ in types[h["header_type"]]["fields"]:
+                if width != "*":
+                    self.bits[h["name"]][name] = (at, width)
+                    at += width
+            self.length[h["name"]] = at // 8
+            self.most[h["name"]] = types[h["header_type"]].get("max_length", 0) - at // 8
+        (parser,) = bmv2["parsers"]
+        self.states = {s["name"]: s for s in parser["parse_states"]}
+        self.first = parser["init_state"]
+        self.read_keys(bmv2)
+        self.place()
+        self.parsed = {name: self.parse(s) for name, s in self.states.items() if self.reached(name)}
+
+    def reached(self, name):
+        seen, todo = set(), [self.first]
+        while todo:
+            s = todo.pop()
+            if s is not DONE and s not in seen:
+                seen.add(s)
+                todo += [t["next_state"] for t in self.states[s]["transitions"]]
+        return name in seen
+
+    def read_keys(self, bmv2):
+        """What the ingress's tables match: headers' fields, and flags."""
+        self.port = False
+        self.used, self.valid = {}, []
+        for pipe in bmv2["pipelines"]:
+            for table in pipe["tables"]:
+                if pipe["name"] != "ingress":
+                    raise Error(f"table {table['name']} is the egress's: only the ingress has any")
+                for key in table["key"]:
+                    header, field = key["target"]
+                    if header == "standard_metadata" and field == "ingress_port":
+                        self.port = True
+                    elif header not in self.bits:
+                        raise Error(f"{table['name']} matches {key['name']}, which is no header's")
+                    elif field == VALID:
+                        if header not in self.valid:
+                            self.valid.append(header)
+                    elif field in self.bits[header]:
+                        self.used.setdefault(header, set()).add(field)
+                    else:
+                        raise Error(f"{table['name']} matches {key['name']}, a varbit")
+
+    def place(self):
+        """Gives each field a place in the key, and a header that a table asks
+        the validity of a flag. Fields next to each other stay so, for a row
+        to copy as one, if there is room."""
+        self.at = {}  # a header's byte, to the key's
+        self.flag = dict(zip(self.valid, FLAGS))
+        if len(self.valid) > len(FLAGS):
+            raise Error(f"{len(self.valid)} headers' validity is matched, past {len(FLAGS)}")
+        free = [k not in RESERVED for k in range(self.key_bytes)]
+
+        def fit(header, run):
+            for k in range(self.key_bytes - len(run) + 1):
+                if all(free[k : k + len(run)]):
+                    for i, b in enumerate(run):
+                        self.at[header, b], free[k + i] = k + i, False
+                    return True
+            return False
+
+        runs = []
+        for header, fields in self.used.items():
+            spans = sorted(self.bytes_of(header, f) for f in fields)
+            run = []  # of spans
+            for lo, hi in spans:
+                if run and lo > run[-1][1]:
+                    runs.append((header, run))
+                    run = []
+                run.append((lo, hi))
+            runs.append((header, run))
+        runs.sort(key=lambda r: r[1][0][0] - max(hi for _, hi in r[1]))
+        for header, run in runs:
+            lo, hi = run[0][0], max(hi for _, hi in run)
+            if fit(header, range(lo, hi)):
+                continue
+            # Parts of it, none of which share a byte.
+            parts = []
+            for lo, hi in run:
+                if parts and lo < parts[-1][1]:
+                    parts[-1][1] = max(hi, parts[-1][1])
+                else:
+                    parts.append([lo, hi])
+            for lo, hi in parts:
+                if not fit(header, range(lo, hi)):
+                    raise Error(f"the tables match more than a key of {self.key_bytes} bytes holds")
+
+    def bytes_of(self, header, field):
+        at, width = self.bits[header][field]
+        return at // 8, (at + width + 7) // 8
+
+    def layout(self):
+        """Each of the key's fields: its name, byte, bit and width."""
+        out = [("standard_metadata.ingress_port", KEY_VPORT, 0, 8)] if self.port else []
+        for header, (byte, flag) in self.flag.items():
+            out.append((f"{header}.isValid()", byte, 7 - flag.bit_length() + 1, 1))
+        for header, fields in self.used.items():
+            for field in fields:
+                at, width = self.bits[header][field]
+                out.append((f"{header}.{field}", self.at[header, at // 8], at % 8, width))
+        return sorted(out, key=lambda f: (f[1:], f[0]))
+
+    def parse(self, state):
+        """A P4 state's pieces; that which its select is by; its bytes of
+        that; its cases, each a value and a mask of them, and the state it
+        goes to; and what is to be skipped after its headers."""
+        where = f"state {state['name']}"
+        if fails(state):
+            return [], None, [], [(None, None, DONE)], None
+        headers, scalars, varbit = [], {}, None
+        for op in state["parser_ops"]:
+            args = op["parameters"]
+            if varbit:
+                raise Error(f"{where}: something after a varbit")
+            if op["op"] in ("extract", "extract_VL") and args[0]["type"] != "regular":
+                raise Error(f"{where}: a header stack or union")
+            if op["op"] == "extract":
+                headers.append(args[0]["value"])
+            elif op["op"] == "extract_VL":
+                varbit = args[0]["value"], args[1]
+            elif op["op"] == "set" and args[0]["value"][0] == "scalars":
+                scalars[args[0]["value"][1]] = args[1]
+            else:
+                raise Error(f"{where}: a statement other than an extract")
+        if not headers:
+            if state["transition_key"] or varbit:
+                raise Error(f"{where} selects by no header of its own")
+            return [], None, [], [(None, None, state["transitions"][0]["next_state"])], None
+        for h in headers:
+            if self.length[h] > BEAT:
+                raise Error(f"{where}: {h} is longer than the {BEAT} bytes the parser sees")
+
+        header, cases = self.cases(where, state)
+        bad = []
+        if varbit:
+            header, skip, bad = self.varbit(where, headers[-1], varbit, scalars, header)
+        else:
+            skip = None
+        # Values of the length that have no varbit end the parsing there.
+        cases = [(v, m, DONE) for v, m in bad] + cases
+        by = sorted({b for v, m, _ in cases for b in m})
+        if len(by) > SELECTS:
+            raise Error(f"{where} selects by {len(by)} bytes, past {SELECTS}")
+
+        pieces = []
+        select = None
+        for h in headers:
+            mine = self.pieces(where, h, by if h == header else [], varbit and h == headers[-1])
+            if h == header and by:
+                select = len(pieces) + next(
+                    i for i, p in enumerate(mine) if p.base <= by[0] and by[-1] < p.base + WINDOW
+                )
+            pieces += mine
+        if len(cases) == 1 and not by:
+            select = len(pieces) - 1
+        return pieces, select, by, cases, skip
+
+    def cases(self, where, state):
+        """Its select's cases, by bytes of the one header it returns."""
+        header = None
+        fields = []
+        for key in state["transition_key"]:
+            if key["type"] != "field" or key["value"][0] not in self.bits:
+                raise Error(f"{where} selects by other than a header's field")
+            h, f = key["value"]
+            if header not in (None, h):
+                raise Error(f"{where} selects by two headers")
+            header = h
+            fields.append(self.bits[h][f])
+        extracted = [op["parameters"][0]["value"] for op in state["parser_ops"]]
+        if header and header not in extracted:
+            raise Error(f"{where} selects by {header}, another state's")
+        cases = []
+        for t in state["transitions"]:
+            if t["type"] == "default":
+                cases.append(({}, {}, t["next_state"]))
+                break
+            if t["type"] != "hexstr":
+                raise Error(f"{where} selects by a value set")
+            value = int(t["value"], 16)
+            mask = int(t["mask"], 16) if t["mask"] else -1
+            v, m = {}, {}
+            # Each field is in whole bytes of the value, the last lowest.
+            for at, width in reversed(fields):
+                for i in range(width):
+                    if mask >> i & 1:
+                        bit = at + width - 1 - i
+                        b, one = bit // 8, 0x80 >> bit % 8
+                        m[b] = m.get(b, 0) | one
+                        v[b] = v.get(b, 0) | (one if value >> i & 1 else 0)
+                whole = (width + 7) // 8 * 8
+                value, mask = value >> whole, mask >> whole
+            cases.append((v, m, t["next_state"]))
+        else:
+            # None of them: the headers are extracted all the same.
+            cases.append(({}, {}, DONE))
+        return header, cases
+
+    def varbit(self, where, last, varbit, scalars, selected):
+        """What a varbit after header `last` has the parser skip, past four
+        times the low half of the header's first byte; and that byte's values
+        for which there is none."""
+        name, length = varbit
+        if name in self.valid:
+            raise Error(f"{where}: {name}, a varbit, has its validity matched")
+        if selected not in (None, last) or self.length[last] > WINDOW:
+            raise Error(f"{where}: a varbit after a header it cannot be skipped by")
+
+        def bits(n):
+            def field(header, f):
+                if header == "scalars" and f in scalars:
+                    return evaluate(scalars[f], field)
+                if header == last and self.bits[last].get(f) == (4, 4):
+                    return n
+                raise Error(f"{where}: a varbit's length by {header}.{f}")
+
+            return evaluate(length, field) & 0xFFFF_FFFF
+
+        good = {n: bits(n) for n in range(16)}
+        good = {n: b for n, b in good.items() if b % 8 == 0 and b <= 8 * self.most[name]}
+        skips = {self.length[last] + b // 8 - 4 * n for n, b in good.items()}
+        if len(skips) != 1 or not 0 <= min(skips) < BEAT:
+            raise Error(f"{where}: a varbit's length other than four times a header's, and so many")
+        bad = []
+        n = 0
+        while n < 16:
+            size = 16
+            while n % size or any(i in good for i in range(n, n + size)):
+                size //= 2
+                if not size:
+                    break
+            if size:
+                bad.append(({0: n}, {0: 16 - size}))
+            n += size or 1
+        return last, skips.pop(), bad
+
+    def pieces(self, where, header, by, varbit):
+        """`header` in windows, each with at most FIELDS runs of the bytes the
+        key has, and one of them with all of `by`. One that a varbit follows
+        is always from its start, where the length is."""
+        want = sorted(b for h, b in self.at if h == header)
+        out = []
+        base = 0
+        while want or not out:
+            runs = []
+            while want and want[0] < base + WINDOW:
+                b = want[0]
+                if runs and runs[-1][1] == b and self.at[header, b] == self.at[header, b - 1] + 1:
+                    runs[-1][1] = b + 1
+                elif len(runs) < FIELDS:
+                    runs.append([b, b + 1])
+                else:
+                    break
+                want.pop(0)
+            out.append(Piece(header, base, runs, not out))
+            if want and not varbit:
+                base = want[0]
+        if by and not any(p.base <= by[0] and by[-1] < p.base + WINDOW for p in out):
+            if by[-1] - by[0] >= WINDOW:
+                raise Error(f"{where} selects by bytes of {header} too far apart")
+            at = next((i for i, p in enumerate(out) if p.base > by[0]), len(out))
+            out.insert(at, Piece(header, by[0], [], False))
+        return out
+
+    def enter(self, state):
+        """The chip's state for P4's: DONE if no key is of anything in it."""
+        seen = set()
+        while state is not DONE and not self.parsed[state][0]:
+            if state in seen:
+                raise Error(f"state {state} never ends")
+            seen.add(state)
+            state = self.parsed[state][3][0][2]
+        if state is DONE or not self.wanted(state, set()):
+            return DONE
+        return At(state, 0, False, DONE)
+
+    def wanted(self, state, seen):
+        if state is DONE or state in seen:
+            return False
+        seen.add(state)
+        pieces, _, _, cases, _ = self.parsed[state]
+        return any(p.runs or p.header in self.flag for p in pieces) or any(
+            self.wanted(to, seen) for _, _, to in cases
+        )
+
+    def compile(self):
+        first = self.enter(self.first)
+        if first is DONE:
+            raise Error("the tables match nothing that the parser extracts")
+        order, depth = [], {}
+
+        def visit(at, path):
+            if at is DONE:
+                return 0
+            if at in path:
+                raise Error(f"state {at.parse} is in a loop")
+            if at not in depth:
+                order.append(at)
+                depth[at] = 1 + max(visit(r[2], [*path, at]) for r in self.rows(at))
+            return depth[at]
+
+        steps = visit(first, [])
+        if steps > self.max_steps:
+            raise Error(f"the parser takes {steps} steps, past {self.max_steps}")
+        if len(order) > STATES:
+            raise Error(f"the parser takes {len(order)} states, past {STATES}")
+        rows = []
+        for at in order:
+            for value, mask, to, advance, ihl in self.rows(at):
+                rows.append(self.row(order, at, value, mask, to, advance, ihl))
+        if len(rows) > self.max_rows:
+            raise Error(f"the parser takes {len(rows)} rows, past {self.max_rows}")
+        layout = self.layout()
+        key_bytes = max(byte + (bit + width + 7) // 8 for _, byte, bit, width in layout)
+        return Program(rows, self.sel(first), steps, key_bytes, layout)
+
+    def rows(self, at):
+        """The rows of `at`: each a value and mask, by the header's bytes, the
+        state it goes to, and how far, with the header's own length or not."""
+        pieces, select, _, cases, skip = self.parsed[at.parse]
+        here = pieces[at.piece]
+        end = at.piece + 1 == len(pieces)
+        # To the next piece, whose base is its own header's.
+        ahead = -here.base if end or pieces[at.piece + 1].first else pieces[at.piece + 1].base - here.base
+        if end or pieces[at.piece + 1].first:
+            ahead += self.length[here.header]
+        ihl = end and skip is not None
+        if ihl:
+            ahead = skip
+        if ahead >= BEAT:
+            raise Error(f"state {at.parse}: more past {here.header} than the {BEAT} bytes the parser sees")
+
+        def then(decided, to):
+            if end:
+                return self.enter(to)
+            rest = pieces[at.piece + 1 :]
+            if decided and self.enter(to) is DONE and not any(
+                p.runs or p.header in self.flag for p in rest
+            ):
+                return DONE
+            return At(at.parse, at.piece + 1, decided, to if decided else DONE)
+
+        if at.piece == select:
+            return [(v or {}, m or {}, then(True, to), ahead, ihl) for v, m, to in cases]
+        return [({}, {}, then(at.decided, at.to), ahead, ihl)]
+
+    def sel(self, at):
+        """The bytes from the window's start that `at` matches."""
+        if at is DONE:
+            return (0,) * SELECTS
+        pieces, select, by, _, _ = self.parsed[at.parse]
+        by = [b - pieces[at.piece].base for b in by] if at.piece == select else []
+        return tuple([*by, *[0] * (SELECTS - len(by))])
+
+    def row(self, order, at, value, mask, to, advance, ihl):
+        pieces, select, by, _, _ = self.parsed[at.parse]
+        here = pieces[at.piece]
+        flags = [0, 0]
+        if here.first and here.header in self.flag:
+            byte, flag = self.flag[here.header]
+            flags[FLAG_BYTES.index(byte)] = flag
+        by = by if at.piece == select else []
+        done = to is DONE
+        return Row(
+            flags=(ROW_DONE if done else 0) | (ROW_IHL if ihl and not done else 0),
+            state=order.index(at),
+            next=0 if done else order.index(to),
+            advance=0 if done else advance,
+            value=tuple(value.get(b, 0) for b in [*by, *[None] * (SELECTS - len(by))]),
+            mask=tuple(mask.get(b, 0) for b in [*by, *[None] * (SELECTS - len(by))]),
+            need=self.length[here.header] if here.first else 0,
+            key_flags=tuple(flags),
+            sel=self.sel(to),
+            fields=tuple((lo - here.base, self.at[here.header, lo], hi - lo) for lo, hi in here.runs),
+        )
+
+
+def sizes(config):
+    """KEY_BYTES, PARSE_ROWS and PARSE_STEPS of ohm.toml, or of `config`."""
+    chip = tomllib.loads((Path(__file__).resolve().parent.parent / "ohm.toml").read_text())["chip"]
+    if config and config not in chip["config"]:
+        raise Error(f"ohm.toml has no configuration {config}")
+    params = chip["params"] | (chip["config"][config]["params"] if config else {})
+    return params["KEY_BYTES"], params["PARSE_ROWS"], params["PARSE_STEPS"]
+
+
+def frontend(path):
+    """p4c's BMv2 JSON of the program at `path`."""
+    if path.suffix == ".json":
+        return json.loads(path.read_text())
+    # Its messages go to stderr, and the JSON, from a file, to stdout.
+    script = 'o=$(mktemp) && p4c-bm2-ss --arch v1model -o "$o" "$0" >&2 && cat "$o"'
+    if which("p4c-bm2-ss"):
+        command = ["sh", "-c", script, str(path)]
+    else:
+        command = ["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none"]
+        command += ["-v", f"{path.resolve().parent}:/p4:ro", P4C, "sh", "-c", script, f"/p4/{path.name}"]
+    done = subprocess.run(command, stdout=subprocess.PIPE)
+    if done.returncode:
+        raise Error("p4c failed")
+    return json.loads(done.stdout)
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
+    args.add_argument("program", type=Path)
+    args.add_argument("-o", type=Path, help="the .p4b to write, a .key beside it")
+    args.add_argument("--config", help="the configuration of ohm.toml it is for")
+    args = args.parse_args()
+    out = args.o or args.program.with_suffix(".p4b")
+    try:
+        program = Compiler(frontend(args.program), *sizes(args.config)).compile()
+    except (Error, OSError) as e:
+        sys.exit(f"dpu0-p4c: {args.program}: {e}")
+    out.write_bytes(image(program, args.program.stem))
+    lines = [" ".join(map(str, f)) + "\n" for f in program.layout]
+    out.with_suffix(".key").write_text("".join(lines))
+    print(f"{out}: {len(program.rows)} rows, {program.steps} steps, a key of {program.key_bytes} bytes")
+
+
+if __name__ == "__main__":
+    main()

@@ -81,3 +81,7 @@ msix = { vectors = 3, table-offset = 0x1000 }
 [check.e2e]
 run = "dpu0-e2e host"
 links = { ecpf = "dpu0-e2e ecpf" }
+
+# The P4 programs, for the DPU's side of the check to load one.
+[guest]
+dirs = ["p4/"]

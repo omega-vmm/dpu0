@@ -1328,3 +1328,128 @@ fn a_wide_key_holds_ipv6_addresses() {
         assert_eq!(esw.packet_in(), Some((1, f)), "{why}");
     }
 }
+
+/// A P4 program's parser, as `p4/dpu0-p4c` compiled it: its image, and where
+/// a key has each field that its tables match.
+struct P4 {
+    image: &'static [u8],
+    key: &'static str,
+}
+
+const P4_VLAN: P4 = P4 {
+    image: include_bytes!("../p4/vlan.p4b"),
+    key: include_str!("../p4/vlan.key"),
+};
+const P4_IPV6: P4 = P4 {
+    image: include_bytes!("../p4/ipv6.p4b"),
+    key: include_str!("../p4/ipv6.key"),
+};
+
+impl P4 {
+    const HEAD: usize = 48;
+    const ROW: usize = 32;
+
+    fn u16(&self, at: usize) -> u16 {
+        u16::from_le_bytes([self.image[at], self.image[at + 1]])
+    }
+
+    /// Loads it, as the driver does.
+    fn load(&self, esw: &mut Esw) {
+        assert_eq!(&self.image[..4], b"DPU0");
+        let rows = self.image[Self::HEAD..].chunks(Self::ROW);
+        assert_eq!(rows.len(), usize::from(self.u16(6)));
+        for (i, row) in (0..).zip(rows) {
+            let cmd = [&head(CLASS_PARSER, SET, i), row].concat();
+            assert_eq!(esw.command(&cmd, 1), [OK], "row {i}");
+        }
+        for i in self.u16(6)..params::PARSE_ROWS as u16 {
+            assert_eq!(esw.command(&head(CLASS_PARSER, DEL, i), 1), [OK]);
+        }
+        esw.commit(self.image[12..16].try_into().unwrap());
+    }
+
+    /// `rule`, of frames whose field `name` is `value`, right-aligned.
+    fn field(&self, mut rule: Rule, name: &str, value: &[u8]) -> Rule {
+        let line = self.key.lines().find(|l| l.split(' ').next() == Some(name));
+        let line = line.unwrap_or_else(|| panic!("no {name} in the key"));
+        let n: Vec<usize> = line.split(' ').skip(1).map(|n| n.parse().unwrap()).collect();
+        let first = 8 * n[0] + n[1];
+        for i in 0..n[2] {
+            let (at, from) = (first + n[2] - 1 - i, value.len() * 8 - 1 - i);
+            let one = 0x80 >> (at % 8);
+            rule.mask[at / 8] |= one;
+            if value[from / 8] & (0x80 >> (from % 8)) != 0 {
+                rule.key[at / 8] |= one;
+            }
+        }
+        rule
+    }
+}
+
+#[test]
+fn a_p4_program_parses_vlans_and_options() {
+    let mut esw = Esw::new();
+    P4_VLAN.load(&mut esw);
+    let mut rule = Rule::default().ingress(1);
+    for (name, value) in [
+        ("vlan.isValid()", &[1][..]),
+        ("vlan.vid", &7_u16.to_be_bytes()),
+        ("ipv4.isValid()", &[1]),
+        ("ipv4.proto", &[UDP]),
+        ("ipv4.dst", &[10, 0, 0, 1]),
+        ("ports.isValid()", &[1]),
+        ("ports.dst", &53_u16.to_be_bytes()),
+    ] {
+        rule = P4_VLAN.field(rule, name, value);
+    }
+    esw.install(0, &rule.forward(0));
+    let to_dns = P4_VLAN.field(Rule::default(), "vlan.isValid()", &[0]);
+    esw.install(1, &P4_VLAN.field(to_dns, "ports.dst", &[0, 53]).forward(2));
+
+    let dns = |options, frag| udp_with([10, 0, 0, 1], 53, options, frag);
+    // A tag's priority is no part of its VLAN.
+    for f in [tagged(&dns(0, 0), 7), tagged(&dns(2, 0), 7), tagged(&dns(1, 0), 0xe007)] {
+        assert_eq!(esw.host[0].send(&f), std::slice::from_ref(&f));
+    }
+    assert!(esw.host[0].send(&dns(1, 0)).is_empty());
+    assert_eq!(esw.host[1].recv(), Some(dns(1, 0)));
+    // Another VLAN, port, and a fragment past the first.
+    let other = udp([10, 0, 0, 1], 54);
+    for f in [tagged(&dns(0, 0), 8), tagged(&other, 7), other, tagged(&dns(0, 5), 7)] {
+        esw.ecpf.post(1);
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.packet_in(), Some((1, f)));
+    }
+    assert_eq!((esw.counters(0).0, esw.counters(1).0), (3, 1));
+}
+
+#[test]
+fn a_p4_program_parses_ipv6_addresses() {
+    if KEY_LEN < usize::from(P4_IPV6.u16(8)) {
+        return;
+    }
+    let (src, dst): ([u8; 16], [u8; 16]) = (
+        std::array::from_fn(|i| 0x20 + i as u8),
+        std::array::from_fn(|i| 0x40 + i as u8),
+    );
+    let mut esw = Esw::new();
+    P4_IPV6.load(&mut esw);
+    let mut rule = P4_IPV6.field(Rule::default(), "ipv6.src", &src);
+    for (name, value) in [("ipv6.dst", &dst[..]), ("ipv6.next", &[UDP]), ("ports.dst", &[0, 53])] {
+        rule = P4_IPV6.field(rule, name, value);
+    }
+    esw.install(0, &rule.forward(0));
+    let udp6 = |src: &[u8], dst: &[u8], port: u8| {
+        let ip = [&[0x60, 0, 0, 0, 0, 8, UDP, 64], src, dst].concat();
+        frame([2; 6], 0x86dd, &[&ip[..], &[0x12, 0x34, 0, port, 0, 8, 0, 0]].concat())
+    };
+    let hit = udp6(&src, &dst, 53);
+    assert_eq!(esw.host[0].send(&hit), std::slice::from_ref(&hit));
+    let mut last = dst;
+    last[15] ^= 1;
+    for f in [udp6(&dst, &src, 53), udp6(&src, &last, 53), udp6(&src, &dst, 54)] {
+        esw.ecpf.post(1);
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.packet_in(), Some((1, f)));
+    }
+}

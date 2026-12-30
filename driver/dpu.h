@@ -108,9 +108,11 @@
 /* A command on the controlq, and the result of one that has one (dpu0_ctrl). */
 #define DPU_CLASS_TABLE 0
 #define DPU_CLASS_CT 1
+#define DPU_CLASS_PARSER 2
 #define DPU_SET 0
 #define DPU_DEL 1
 #define DPU_READ 2
+#define DPU_COMMIT 3
 #define DPU_ACTION_FORWARD 0
 #define DPU_ACTION_DROP 1
 #define DPU_ACTION_CT 2
@@ -131,6 +133,26 @@ struct dpu_cmd {
 
 #define DPU_CMD_HEAD offsetof(struct dpu_cmd, action)
 #define DPU_CMD_MATCH offsetof(struct dpu_cmd, match)
+
+/* A program of the parser's, as p4/dpu0-p4c compiles it: the bytes of its
+ * key and the parser's steps it takes, the first header's sel, and its rows,
+ * each as a row's command has it after its head.
+ */
+#define DPU_PROGRAM_MAGIC "DPU0"
+#define DPU_PROGRAM_VERSION 1
+#define DPU_ROW_LEN 32
+#define DPU_NAME_LEN 32
+
+struct dpu_program {
+	u8 magic[4];
+	__le16 version;
+	__le16 nrows;
+	__le16 key_len;
+	__le16 steps;
+	u8 sel[4];
+	char name[DPU_NAME_LEN];
+	u8 rows[][DPU_ROW_LEN];
+} __packed;
 
 struct dpu_counters {
 	__le64 packets;
@@ -271,6 +293,10 @@ struct dpu {
 	struct dpu_rule *rules;
 	u16 nconns;
 	struct dpu_conn *conns;
+	/* The parser's program loaded, if any: from the eSwitch's reset, it has
+	 * that of flower's key.
+	 */
+	char program[DPU_NAME_LEN];
 	/* The zones bound, under ct_lock. */
 	struct mutex ct_lock;
 	struct list_head zones;
@@ -296,8 +322,18 @@ int dpu_ring_init(struct dpu *dpu, struct dpu_ring *r, u16 index,
 		  bool irq);
 void dpu_ring_fini(struct dpu_ring *r, enum dma_data_direction dir);
 
+/* flower.c */
+int dpu_ctrl(struct dpu *dpu, size_t in, size_t out);
+struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 class, u8 command, u16 index);
 int dpu_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 		 void *type_data);
+
+/* program.c */
+int dpu_flash_update(struct devlink *devlink,
+		     struct devlink_flash_update_params *params,
+		     struct netlink_ext_ack *extack);
+int dpu_info_get(struct devlink *devlink, struct devlink_info_req *req,
+		 struct netlink_ext_ack *extack);
 
 extern const struct net_device_ops dpu_netdev_ops;
 

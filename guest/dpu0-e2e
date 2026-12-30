@@ -16,6 +16,10 @@ their connection is established, must go by it in hardware. The driver must
 then let go of its rules and connections, unbound from the eSwitch manager,
 without a kernel warning.
 
+Last, `devlink dev flash` loads a P4 program's parser, of p4/vlan.p4. The driver
+must refuse it while a flower rule is offloaded, and a flower rule while it is
+loaded, and have flower's program back from its next probe.
+
 The host's PF reaches the machine's tap through it, and its VFs come up."""
 
 import re
@@ -45,6 +49,10 @@ GAP = 0.1
 # established connections must have forwarded in hardware: half, as those
 # before conntrack offloads the connection go by software.
 MIN_TRACKED = MESSAGES
+
+# The chip's P4 programs, and where the kernel looks for what devlink flashes.
+P4 = Path("/opt/ohm/chip/p4")
+FIRMWARE = Path("/lib/firmware")
 
 # The kernel's taints of an oops and of a warning.
 TAINTS = 1 << 7 | 1 << 9
@@ -215,9 +223,53 @@ def ecpf():
 
     rebind(dev, "dpu")
     expect("driver after its rules", driver(dev), "dpu")
+    p4_program(dev)
     if int(attr(Path("/proc/sys/kernel/tainted"))) & TAINTS:
         raise Failure("the kernel warned:\n" + output("dmesg"))
     say("ok no kernel warning")
+
+
+def p4_program(dev):
+    """Loads a P4 program's parser, and has the driver keep it and flower's
+    rules apart."""
+    handle = f"pci/{dev.name}"
+    image = "vlan.p4b"
+    # A guest without firmware packages has none.
+    FIRMWARE.mkdir(parents=True, exist_ok=True)
+    (FIRMWARE / image).write_bytes((P4 / image).read_bytes())
+    (FIRMWARE / "cut.p4b").write_bytes((P4 / image).read_bytes()[:-1])
+
+    def loaded():
+        return re.search(r"fw\.app\.name (\S+)", output("devlink", "dev", "info", handle))[1]
+
+    def flash(file):
+        return refusal("devlink", "dev", "flash", handle, "file", file)
+
+    def rule():
+        ifc = sorted((dev / "net").iterdir())[0].name
+        subprocess.run(["tc", "qdisc", "add", "dev", ifc, "clsact"], stderr=subprocess.DEVNULL)
+        return refusal("tc", "filter", "add", "dev", ifc, "ingress", "protocol", "ip",
+                       "flower", "skip_sw", "action", "drop")
+
+    run("udevadm", "settle")
+    expect("the parser's program", loaded(), "flower")
+    ensure("not a program" in (flash("cut.p4b") or ""), "a program cut short was loaded")
+    expect("a P4 program's refusal", flash(image), None)
+    expect("the parser's program", loaded(), "vlan")
+    ensure("not flower's" in (rule() or ""), "a flower rule was offloaded by a P4 program's key")
+    say("ok no flower rule beside a P4 program")
+    rebind(dev, "dpu")
+    run("udevadm", "settle")
+    expect("the parser's program after a probe", loaded(), "flower")
+    expect("a flower rule's refusal", rule(), None)
+    ensure("are offloaded" in (flash(image) or ""), "a P4 program was loaded under flower's rules")
+    say("ok no P4 program beside a flower rule")
+
+
+def refusal(*command):
+    """What `command` fails with, or None."""
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return done.stdout.strip() if done.returncode else None
 
 
 def bluefield_name(port):
