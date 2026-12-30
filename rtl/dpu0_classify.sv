@@ -4,24 +4,28 @@
 //
 // A frame from the uplink or the host is parsed (dpu0_parser) and its key
 // looked up in the flow table (dpu0_table): a rule forwards it to a set of
-// vports, or drops it, and a miss goes to the CPU port. A ct rule's frame
-// goes by its connection: that is looked up in the connection table
-// (dpu0_ct), and then the frame again, in the rule's chain with the
-// connection's state. One whose connection is not there, a TCP segment
-// conntrack must see (tcp_ctl), or one whose rule there is ct again, goes to
-// the CPU port. A packet-out goes to its vport, or nowhere.
+// vports, or drops it, and a miss goes to the CPU port. An exact rule has it
+// looked up in the exact table (dpu0_exact), by the bytes of its key that the
+// rule's keyset picks (dpu0_keysets). What is there forwards or drops it, or
+// has it looked up again in the flow table, in the rule's chain with a state
+// of the entry's; and a miss there, in that chain with none. A ct rule is one
+// whose entries are connections: a frame whose connection is not there, or a
+// TCP segment conntrack must see (tcp_ctl), goes to the CPU port. So does one
+// whose second rule is exact again. A packet-out goes to its vport, or
+// nowhere.
 //
 // By stage, S_* what is known in it:
 //   S_IN     the frame                S_KEY    its key, PARSE_STEPS steps after
-//   S_RULE   its rule                 S_CONN   its connection
-//   S_AGAIN  its rule after that      S_DEST   its destinations
-// Each rule and connection counts, in S_AGAIN, the frames that took it.
+//   S_RULE   its rule                 S_PICK   its match in the exact table
+//   S_CONN   its entry there          S_AGAIN  its rule after that
+//   S_DEST   its destinations
+// Each rule and entry counts, in S_AGAIN, the frames that took it.
 //
 // A command (cmd_t) goes through as a frame does, in a cycle of its own, one
 // at a time, and so comes between those before it and those after. It
-// writes the parser's program in S_IN, the flow table in S_KEY, and the
-// connection table in S_CONN, where the place of a connection to set is known, and reads or clears the counters in
-// S_AGAIN. A reset of the tables drops it.
+// writes the parser's program and keysets in S_IN, the flow table in S_KEY,
+// and the exact table in S_CONN, where the place of a match to set is known,
+// and reads or clears the counters in S_AGAIN. A reset of the tables drops it.
 module dpu0_classify
   import dpu0_pkg::*;
 #(
@@ -57,7 +61,7 @@ module dpu0_classify
 );
 
   localparam int S_IN = 0, S_KEY = S_IN + PARSE_CYCLES * PARSE_STEPS, S_RULE = S_KEY + 2,
-                 S_CONN = S_RULE + 4, S_AGAIN = S_CONN + 2, S_DEST = S_AGAIN + 1;
+                 S_PICK = S_RULE + 2, S_CONN = S_PICK + 4, S_AGAIN = S_CONN + 2, S_DEST = S_AGAIN + 1;
   // A command's counters are read, then those that are its taken, and then
   // their sums known, each half in a cycle.
   localparam int S_COUNTS = S_AGAIN + 6, S_DONE = S_COUNTS + 3;
@@ -77,6 +81,7 @@ module dpu0_classify
   typedef struct packed {
     logic [KEY_W-1:0] key;
     logic             tcp_ctl;
+    logic             prog;
   } key_t;
 
   typedef struct packed {
@@ -85,8 +90,12 @@ module dpu0_classify
     action_t          action;
   } rule_t;
 
+  // Of its entry in the exact table: whether it took one, and if that or a
+  // miss has it looked up again; else, where it goes.
   typedef struct packed {
     logic              hit;
+    logic              on;
+    logic [7:0]        vports;
     logic              room;
     logic [CONN_W-1:0] place;
   } found_t;
@@ -113,15 +122,16 @@ module dpu0_classify
       .rst    (table_rst),
       .commit (start && cmd.parser && cmd.op == OP_COMMIT),
       .sel    (cmd.sel),
-      .set    (cmd_q[S_IN] && c_q.parser && c_q.op == OP_SET),
-      .del    (cmd_q[S_IN] && c_q.parser && c_q.op == OP_DEL),
+      .set    (cmd_q[S_IN] && c_q.parser && !c_q.keyset && c_q.op == OP_SET),
+      .del    (cmd_q[S_IN] && c_q.parser && !c_q.keyset && c_q.op == OP_DEL),
       .entry  (c_q.entry[$clog2(PARSE_ROWS)-1:0]),
       .row    (c_q.row),
       .head   (head_q),
       .len    (frame_q[S_IN].desc.len),
       .vport  (frame_q[S_KEY].desc.vport),
       .key    (parsed.key),
-      .tcp_ctl(parsed.tcp_ctl)
+      .tcp_ctl(parsed.tcp_ctl),
+      .prog   (parsed.prog)
   );
 
   // S_KEY to S_RULE, and S_CONN to S_AGAIN.
@@ -130,14 +140,15 @@ module dpu0_classify
   logic [IDX_W-1:0] indexes[2];
   action_t          actions[2];
   rule_t            rule, again;
-  logic             ct_hit, ct_reply, ct_room;
-  logic [CONN_W-1:0] ct_place;
+  logic             exact_hit, exact_room;
+  result_t          exact_result;
+  logic [CONN_W-1:0] exact_place;
 
   assign keys[0] = parsed.key;
   always_comb begin
     keys[1] = key_q[S_CONN].key;
     keys[1][8*KEY_CHAIN+:8] = rule_q[S_CONN].action.chain;
-    keys[1][8*KEY_CT+:8]    = CT_TRK | CT_EST | (ct_reply ? CT_RPL : 8'h00);
+    keys[1][8*KEY_CT+:8]    = exact_result.data;
   end
 
   dpu0_table #(
@@ -145,8 +156,8 @@ module dpu0_classify
   ) u_table (
       .clk,
       .rst       (table_rst),
-      .set       (cmd_q[S_KEY] && !c_q.ct && !c_q.parser && c_q.op == OP_SET),
-      .del       (cmd_q[S_KEY] && !c_q.ct && !c_q.parser && c_q.op == OP_DEL),
+      .set       (cmd_q[S_KEY] && !c_q.exact && !c_q.parser && c_q.op == OP_SET),
+      .del       (cmd_q[S_KEY] && !c_q.exact && !c_q.parser && c_q.op == OP_DEL),
       .cmd       (c_q),
       .key       (keys),
       .hit       (hits),
@@ -157,54 +168,65 @@ module dpu0_classify
   assign rule  = '{hit: hits[0], index: indexes[0], action: actions[0]};
   assign again = '{hit: hits[1], index: indexes[1], action: actions[1]};
 
-  // S_RULE to S_CONN: a frame's connection, or that of a command.
-  conn_t             conn, c_conn;
-  found_t            found;
-  logic              c_set_conn, c_del_conn;
-  logic [CONN_W-1:0] c_place;
+  // S_RULE to S_PICK.
+  logic [EXACT_LEN-1:0][7:0] value;
 
-  logic [KEY_W-1:0] ck;
-
-  assign c_conn = '{
-      zone:  c_q.zone,
-      proto: c_q.key[8*KEY_IP_PROTO+:8],
-      tuple: c_q.key[8*KEY_IP_SRC+:96]
-  };
-  assign ck     = key_q[S_RULE].key;
-  assign conn   = cmd_q[S_RULE] ? c_conn : '{
-      zone:  rule.action.zone,
-      proto: ck[8*KEY_IP_PROTO+:8],
-      tuple: ck[8*KEY_IP_SRC+:96]
-  };
-
-  assign c_set_conn = cmd_q[S_CONN] && c_q.ct && c_q.op == OP_SET && ct_room;
-  assign c_del_conn = cmd_q[S_CONN] && c_q.ct && c_q.op == OP_DEL;
-  assign c_place    = c_q.op == OP_SET ? ct_place : c_q.entry[CONN_W-1:0];
-
-  dpu0_ct u_ct (
+  dpu0_keysets u_keysets (
       .clk,
-      .rst      (table_rst),
-      .ready,
-      .conn,
-      .hit      (ct_hit),
-      .hit_reply(ct_reply),
-      .room     (ct_room),
-      .place    (ct_place),
-      .set      (c_set_conn),
-      .del      (c_del_conn),
-      .entry    (c_place),
-      .set_conn (c_conn),
-      .set_reply(c_q.reply)
+      .rst   (table_rst),
+      .commit(start && cmd.parser && cmd.op == OP_COMMIT),
+      .set   (cmd_q[S_IN] && c_q.keyset && c_q.op == OP_SET),
+      .del   (cmd_q[S_IN] && c_q.keyset && c_q.op == OP_DEL),
+      .entry (c_q.entry[KEYSET_W-1:0]),
+      .picks (c_q.picks),
+      .prog  (key_q[S_RULE].prog),
+      .keyset(rule.action.keyset),
+      .key   (key_q[S_RULE].key),
+      .value
   );
 
-  // A frame hits a connection if it is a ct rule's, has one, and may go by
-  // it.
+  // S_PICK to S_CONN: a frame's entry in the exact table, or a command's.
+  exact_t            match;
+  found_t            found;
+  logic              c_set, c_del;
+  logic [CONN_W-1:0] c_place;
+
+  assign match   = cmd_q[S_PICK] ? c_q.match
+                                 : '{number: rule_q[S_PICK].action.number, value: value};
+  assign c_set   = cmd_q[S_CONN] && c_q.exact && c_q.op == OP_SET && exact_room;
+  assign c_del   = cmd_q[S_CONN] && c_q.exact && c_q.op == OP_DEL;
+  assign c_place = c_q.op == OP_SET ? exact_place : c_q.entry[CONN_W-1:0];
+
+  dpu0_exact u_exact (
+      .clk,
+      .rst       (table_rst),
+      .ready,
+      .match,
+      .hit       (exact_hit),
+      .hit_result(exact_result),
+      .room      (exact_room),
+      .place     (exact_place),
+      .set       (c_set),
+      .del       (c_del),
+      .entry     (c_place),
+      .set_match (c_q.match),
+      .set_result(c_q.result)
+  );
+
+  // Whether a frame's rule is exact, and if it is for its connection, whether
+  // it may go by one.
+  logic exact, may;
+
   always_comb begin
-    found.hit = valid_q[S_CONN] && !frame_q[S_CONN].packet_out && rule_q[S_CONN].hit &&
-                rule_q[S_CONN].action.ct && ct_hit && !key_q[S_CONN].tcp_ctl &&
-                (key_q[S_CONN].key[8*KEY_FLAGS+:8] & KEY_L4) != '0;
-    found.room  = ct_room;
-    found.place = cmd_q[S_CONN] ? c_place : ct_place;
+    exact = valid_q[S_CONN] && !frame_q[S_CONN].packet_out && rule_q[S_CONN].hit &&
+            rule_q[S_CONN].action.exact;
+    may   = !rule_q[S_CONN].action.ct || !key_q[S_CONN].tcp_ctl &&
+            (key_q[S_CONN].key[8*KEY_FLAGS+:8] & KEY_L4) != '0;
+    found.hit    = exact && may && exact_hit;
+    found.on     = exact && (exact_hit ? may && exact_result.on : !rule_q[S_CONN].action.ct);
+    found.vports = exact_result.data;
+    found.room   = exact_room;
+    found.place  = cmd_q[S_CONN] ? c_place : exact_place;
   end
 
   // S_AGAIN to S_DEST.
@@ -221,9 +243,11 @@ module dpu0_classify
     to = '0;
     if (f.packet_out) begin
       for (int v = 0; v < VPORTS; v++) to[v] = !f.drop && f.desc.vport == 3'(v);
-    end else if (first.hit && !first.action.ct) begin
+    end else if (first.hit && !first.action.exact) begin
       to[VPORTS-1:0] = first.action.vports[VPORTS-1:0];
-    end else if (went.hit && again.hit && !again.action.ct) begin
+    end else if (went.hit && !went.on) begin
+      to[VPORTS-1:0] = went.vports[VPORTS-1:0];
+    end else if (went.on && again.hit && !again.action.exact) begin
       to[VPORTS-1:0] = again.action.vports[VPORTS-1:0];
     end else begin
       to[VPORTS] = 1'b1;
@@ -234,18 +258,18 @@ module dpu0_classify
   assign dest_desc  = frame_q[S_DEST].desc;
 
   // The counters: those of the rules that frames took first, of those they
-  // took after their connections, and of the connections. A rule's are in
+  // took after the exact table, and of its entries. A rule's are in
   // the first two, and its counts their sums. Until the tables are ready,
   // the rules' are cleared.
-  logic             c_rule, c_conn_now, c_clear, looked_up;
+  logic             c_rule, c_exact, c_clear, looked_up;
   logic [IDX_W-1:0] wipe_q;
   logic [15:0]      bytes;
   logic [63:0]      packets[3], totals[3];
 
   assign bytes      = 16'(f.desc.len);
   assign looked_up  = valid_q[S_AGAIN] && !f.packet_out;
-  assign c_rule     = cmd_q[S_AGAIN] && !c_q.ct && !c_q.parser;
-  assign c_conn_now = cmd_q[S_AGAIN] && c_q.ct;
+  assign c_rule     = cmd_q[S_AGAIN] && !c_q.exact && !c_q.parser;
+  assign c_exact = cmd_q[S_AGAIN] && c_q.exact;
   assign c_clear    = c_q.op == OP_SET;
 
   function automatic logic [IDX_W-1:0] rule_index(logic [IDX_W-1:0] index);
@@ -271,7 +295,7 @@ module dpu0_classify
   ) u_again (
       .clk,
       .rst_n,
-      .en     (!ready || c_rule || went.hit && again.hit),
+      .en     (!ready || c_rule || went.on && again.hit),
       .clear  (!ready || c_rule && c_clear),
       .count  (ready && !c_rule),
       .index  (rule_index(again.index)),
@@ -285,16 +309,16 @@ module dpu0_classify
   ) u_conns (
       .clk,
       .rst_n,
-      .en     (c_conn_now && (went.room || !c_clear) || went.hit),
-      .clear  (c_conn_now && c_clear),
-      .count  (!c_conn_now),
+      .en     (c_exact && (went.room || !c_clear) || went.hit),
+      .clear  (c_exact && c_clear),
+      .count  (!c_exact),
       .index  (went.place),
       .bytes,
       .packets(packets[2]),
       .total  (totals[2])
   );
 
-  // The sum of a rule's two counts, or a connection's one: its low half, and
+  // The sum of a rule's two counts, or an entry's one: its low half, and
   // the high halves to add to its carry.
   typedef struct packed {
     logic [31:0] a;
@@ -312,7 +336,7 @@ module dpu0_classify
   sum_t  sum_packets_q, sum_bytes_q;
 
   function automatic pair_t taken(logic [63:0] counts[3]);
-    return '{a: c_q.ct ? counts[2] : counts[0], b: c_q.ct ? 64'd0 : counts[1]};
+    return '{a: c_q.exact ? counts[2] : counts[0], b: c_q.exact ? 64'd0 : counts[1]};
   endfunction
 
   function automatic sum_t halves(pair_t p);
@@ -337,9 +361,9 @@ module dpu0_classify
     wipe_q <= wipe_q + 1'b1;
 
     if (start) c_q <= cmd;
-    // Of a connection set, whether it was, and where.
+    // Of a match set, whether it was, and where.
     if (cmd_q[S_AGAIN]) begin
-      cmd_result.ok    <= !c_q.ct || !c_clear || went.room;
+      cmd_result.ok    <= !c_q.exact || !c_clear || went.room;
       cmd_result.entry <= 16'(went.place);
     end
     two_packets_q      <= taken(packets);
@@ -380,6 +404,6 @@ module dpu0_classify
   assign busy = valid_q != '0 || c_busy_q || !ready && !table_rst;
 
   logic unused;
-  assign unused = ^{first.action, again.action, c_q.valid, c_q.sel, ck};
+  assign unused = ^{first.action, again.action, went.vports, c_q.valid, c_q.sel};
 
 endmodule

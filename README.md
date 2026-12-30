@@ -29,8 +29,8 @@ Between them is the eSwitch. The uplink and each of the host's functions is a
 vport of it, and each vport has a representor, a network interface, in the
 DPU's OS. A frame that no rule takes goes up its vport's representor, to
 software. The driver puts tc flower rules in the flow table, and the
-connections conntrack has established in the connection table, and frames
-that match are forwarded, replicated, dropped and counted in hardware.
+connections conntrack has established in the exact table, and frames that match
+are forwarded, replicated, dropped and counted in hardware.
 
 | | |
 | --- | --- |
@@ -39,7 +39,8 @@ that match are forwarded, replicated, dropped and counted in hardware.
 | [`rtl/dpu0_slots.sv`](rtl/dpu0_slots.sv) | The packet buffer's free slots |
 | [`rtl/dpu0_table.sv`](rtl/dpu0_table.sv) | The flow table, ternary |
 | [`rtl/dpu0_classify.sv`](rtl/dpu0_classify.sv) | The classifier, a pipeline of a frame a cycle |
-| [`rtl/dpu0_ct.sv`](rtl/dpu0_ct.sv) | The connection table, a hash table in RAM |
+| [`rtl/dpu0_exact.sv`](rtl/dpu0_exact.sv) | The exact table, connections' too, a hash table in RAM |
+| [`rtl/dpu0_keysets.sv`](rtl/dpu0_keysets.sv) | What of a frame's key it is looked up there by |
 | [`rtl/dpu0_counters.sv`](rtl/dpu0_counters.sv) | The rules' and connections' counters |
 | [`rtl/dpu0_tally.sv`](rtl/dpu0_tally.sv) | Half of each counter, in RAM |
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
@@ -87,7 +88,8 @@ program's rules in the flow table.
 | | Small | 400g |
 | --- | --- | --- |
 | Rules | 16 | 64 |
-| Connections, each direction an entry | 1,024 | 32,768 |
+| Entries in the exact table, one a connection's direction | 1,024 | 32,768 |
+| Bytes of a match there | 16 | 40 |
 | Frames a queue holds | 8 | 32 |
 | Packet buffer, 2 KiB slots | 128 | 256 |
 | Parser's rows, and its steps | 32, 4 | 32, 4 |
@@ -111,8 +113,10 @@ in the typical corner:
 
 | | Longest path, ps |
 | --- | --- |
-| Flow table | 677 |
-| Classifier and counters | 700 |
+| Exact table | 487 |
+| Its keysets | 598 |
+| Classifier and counters | 701 |
+| Flow table | 717 |
 | virtio-net, the host's | 725 |
 | Parser | 837 |
 | eSwitch's buffers and queues | 898 |
@@ -120,8 +124,9 @@ in the typical corner:
 
 So the eSwitch is within 1 GHz, its parser and buffers by less than the 10% or
 so that chance moves these, and the virtqueue engine is 5 ps over. In the slow
-corner none is: the virtqueue engine takes 1,401 ps, the buffers 1,412, the
-parser 1,293, virtio-net 1,150, the classifier 1,079 and the flow table 1,022.
+corner only the exact table is, by 681 ps: the buffers take 1,412, the
+virtqueue engine 1,401, the parser 1,293, virtio-net 1,150, the classifier
+1,091, the flow table 1,075 and the keysets 905.
 Wires' true lengths and paths between blocks are not in these.
 
 ## License
