@@ -306,9 +306,9 @@ static int dpu_table_write(struct dpu *dpu, u16 index,
 	c->action = r->action;
 	c->chain = r->chain;
 	c->vports = cpu_to_le16(r->vports);
-	memcpy(c->key, r->key, KEY_LEN);
-	memcpy(c->mask, r->mask, KEY_LEN);
-	return dpu_ctrl(dpu, sizeof(*c), 0);
+	memcpy(c->match, r->key, KEY_LEN);
+	memcpy(c->match + dpu->key_len, r->mask, KEY_LEN);
+	return dpu_ctrl(dpu, DPU_CMD_MATCH + 2 * dpu->key_len, 0);
 }
 
 static int dpu_clear(struct dpu *dpu, u8 class, u16 index)
@@ -528,8 +528,9 @@ static int dpu_conn_replace(struct dpu_ct_zone *z, struct flow_cls_offload *f)
 	c = dpu_cmd(dpu, DPU_CLASS_CT, DPU_SET, 0);
 	c->action = reply ? DPU_CONN_REPLY : 0;
 	c->vports = cpu_to_le16(z->zone);
-	memcpy(c->key, key, KEY_LEN);
-	err = dpu_ctrl(dpu, DPU_CONN_LEN, sizeof(dpu->ctrl_buf->entry));
+	memcpy(c->match, key, KEY_LEN);
+	err = dpu_ctrl(dpu, DPU_CMD_MATCH + dpu->key_len,
+		       sizeof(dpu->ctrl_buf->entry));
 	if (err)
 		goto unlock;
 	index = le16_to_cpu(dpu->ctrl_buf->entry);

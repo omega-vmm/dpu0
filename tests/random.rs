@@ -19,17 +19,20 @@ const PLACES: usize = VPORTS as usize + 1;
 const CPU: usize = PLACES - 1;
 const UPLINK: usize = 0;
 
+/// A frame's key, and where a rule has its mask.
+const KEY_LEN: usize = dpu0::params::KEY_BYTES as usize;
+const MASK: usize = 8 + KEY_LEN;
 const CTRLQ: u16 = 2;
 /// `dpu0_ctrl`'s commands on the flow table: a rule's length and actions.
 const SET: u8 = 0;
 const READ: u8 = 2;
-const RULE_LEN: usize = 72;
+const RULE_LEN: usize = MASK + KEY_LEN;
 const DROP: u8 = 1;
 const CT: u8 = 2;
 const COUNTERS_LEN: usize = 16;
 /// Its commands' class for the connection table, and a connection's length.
 const CLASS_CT: u8 = 1;
-const CONN_LEN: usize = 40;
+const CONN_LEN: usize = 8 + KEY_LEN;
 const ZONE: u16 = 9;
 
 /// The vports each rule forwards to, none to drop. Rule i matches the
@@ -152,7 +155,7 @@ impl Bench {
             cmd[6] = vports.iter().map(|v| 1 << v).sum();
             // The key's destination MAC address, and its mask.
             cmd[10..16].copy_from_slice(&mac(i));
-            cmd[42..48].fill(0xff);
+            cmd[MASK + 2..MASK + 8].fill(0xff);
             self.command(&cmd, 0);
         }
         self.counts = Default::default();
@@ -160,14 +163,14 @@ impl Bench {
         (ct[1], ct[2], ct[4], ct[5]) = (SET, CT_RULE as u8, CT, 1);
         ct[6..8].copy_from_slice(&ZONE.to_le_bytes());
         ct[10..16].copy_from_slice(&mac(TRACKED));
-        ct[42..48].fill(0xff);
+        ct[MASK + 2..MASK + 8].fill(0xff);
         // In chain 0 alone.
-        ct[40 + 17] = 0xff;
+        ct[MASK + 17] = 0xff;
         self.command(&ct, 0);
         let mut after = [0; RULE_LEN];
         (after[1], after[2], after[6]) = (SET, CONN_RULE as u8, 1 << CONN_TO);
         // The key's chain, and its mask.
-        (after[8 + 17], after[40 + 17]) = (1, 0xff);
+        (after[8 + 17], after[MASK + 17]) = (1, 0xff);
         self.command(&after, 0);
         self.tracked = Default::default();
         for i in (0..CONNS).step_by(2) {

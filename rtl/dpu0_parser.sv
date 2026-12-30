@@ -58,19 +58,19 @@ module dpu0_parser
     case (i)
       0, 1, 2: begin
         r.state     = ETHERNET;
-        r.fields[0] = field(5'd0, 5'(KEY_DST_MAC), 6'd6);
-        r.fields[1] = field(5'd6, 5'(KEY_SRC_MAC), 6'd6);
-        r.fields[2] = field(5'd12, 5'(KEY_ETHERTYPE), 6'd2);
+        r.fields[0] = field(5'd0, KEY_AW'(KEY_DST_MAC), 6'd6);
+        r.fields[1] = field(5'd6, KEY_AW'(KEY_SRC_MAC), 6'd6);
+        r.fields[2] = field(5'd12, KEY_AW'(KEY_ETHERTYPE), 6'd2);
       end
       3, 4, 5, 6, 7, 8, 9: begin
         r.state     = IPV4;
-        r.fields[0] = field(5'd9, 5'(KEY_IP_PROTO), 6'd1);
-        r.fields[1] = field(5'd12, 5'(KEY_IP_SRC), 6'd4);
-        r.fields[2] = field(5'd16, 5'(KEY_IP_DST), 6'd4);
+        r.fields[0] = field(5'd9, KEY_AW'(KEY_IP_PROTO), 6'd1);
+        r.fields[1] = field(5'd12, KEY_AW'(KEY_IP_SRC), 6'd4);
+        r.fields[2] = field(5'd16, KEY_AW'(KEY_IP_DST), 6'd4);
       end
       10, 11, 12: begin
-        r.fields[0] = field(5'd0, 5'(KEY_SRC_PORT), 6'd2);
-        r.fields[1] = field(5'd2, 5'(KEY_DST_PORT), 6'd2);
+        r.fields[0] = field(5'd0, KEY_AW'(KEY_SRC_PORT), 6'd2);
+        r.fields[1] = field(5'd2, KEY_AW'(KEY_DST_PORT), 6'd2);
       end
       default: ;
     endcase
@@ -132,9 +132,9 @@ module dpu0_parser
         r.value     = {8'h04, 8'h06, 8'h00, 8'h08};
         r.mask      = '1;
         r.flags     = 16'(KEY_ARP);
-        r.fields[0] = field(5'd5, 5'(KEY_IP_PROTO), 6'd1);
-        r.fields[1] = field(5'd12, 5'(KEY_IP_SRC), 6'd4);
-        r.fields[2] = field(5'd22, 5'(KEY_IP_DST), 6'd4);
+        r.fields[0] = field(5'd5, KEY_AW'(KEY_IP_PROTO), 6'd1);
+        r.fields[1] = field(5'd12, KEY_AW'(KEY_IP_SRC), 6'd4);
+        r.fields[2] = field(5'd22, KEY_AW'(KEY_IP_DST), 6'd4);
       end
       default: if (i != 2) r = '0;
     endcase
@@ -258,7 +258,8 @@ module dpu0_parser
       from = '0;
       for (int k = 0; k < KEY_LEN; k++) begin
         for (int f = 0; f < PARSE_FIELDS; f++) begin
-          if (6'(k) >= 6'(r.fields[f].dst) && 6'(k) < r.fields[f].upto) begin
+          if ((KEY_AW+1)'(k) >= (KEY_AW+1)'(r.fields[f].dst) &&
+              (KEY_AW+1)'(k) < r.fields[f].upto) begin
             take[k] = 1'b1;
             from[k] |= 5'(k) + r.fields[f].by;
           end
@@ -299,6 +300,9 @@ module dpu0_parser
   end
   assign tcp_ctl = at[PARSE_STEPS].slow;
 
+  if (KEY_LEN != 32 && KEY_LEN != 64 && KEY_LEN != 128) begin : g_check_key
+    $error("KEY_BYTES is %0d, not 32, 64 or 128", KEY_LEN);
+  end
   if (1 << ROW_W != PARSE_ROWS || PARSE_ROWS < 16) begin : g_check
     $error("PARSE_ROWS is %0d, not a power of two from 16", PARSE_ROWS);
   end

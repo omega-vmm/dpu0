@@ -33,7 +33,7 @@ const ROW_IHL: u8 = 1 << 2;
 const COUNTERS_LEN: usize = 16;
 
 /// A frame's key, as `dpu0_pkg` lays it out.
-const KEY_LEN: usize = 32;
+const KEY_LEN: usize = params::KEY_BYTES as usize;
 const KEY_VPORT: usize = 0;
 const KEY_FLAGS: usize = 1;
 const KEY_IPV4: u8 = 1 << 0;
@@ -59,13 +59,25 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 
 /// A rule: what of a frame's key it matches, and its action.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Rule {
     key: [u8; KEY_LEN],
     mask: [u8; KEY_LEN],
     action: u8,
     chain: u8,
     vports: u16,
+}
+
+impl Default for Rule {
+    fn default() -> Self {
+        Self {
+            key: [0; KEY_LEN],
+            mask: [0; KEY_LEN],
+            action: ACTION_FORWARD,
+            chain: 0,
+            vports: 0,
+        }
+    }
 }
 
 impl Rule {
@@ -315,6 +327,7 @@ fn the_tables_have_their_sizes() {
         u64::from(esw.reg(PARSER)),
         params::PARSE_ROWS | params::PARSE_STEPS << 16
     );
+    assert_eq!(u64::from(esw.reg(KEY)), params::KEY_BYTES);
 }
 
 #[test]
@@ -1174,8 +1187,8 @@ fn parser_commands_that_cannot_be_carried_out_are_refused() {
         (with(16, 65), "a need past the first beat"),
         (with(20, 32), "a byte to match past the window"),
         (with(24, 21), "a field past the window"),
-        (with(25, 21), "a field past the key"),
-        (with(26, 33), "a field longer than the key"),
+        (with(25, KEY_LEN as u8 - 11), "a field past the key"),
+        (with(26, 33), "a field longer than the window"),
         (set[..set.len() - 1].to_vec(), "a row cut short"),
         (head(CLASS_PARSER, READ, 0), "a read"),
         (commit([12, 32, 0, 0]), "a first byte past the window"),
@@ -1227,4 +1240,91 @@ fn a_commit_amid_frames_loses_and_mixes_none() {
         both += u32::from(new > 0 && old > 0);
     }
     assert!(both > 2, "{both} commits came amid the frames");
+}
+
+/// UDP over IPv6, whose addresses take a key of 64 bytes: each is 16 of them.
+#[test]
+fn a_wide_key_holds_ipv6_addresses() {
+    const KEY_IP6_SRC: usize = 32;
+    const KEY_IP6_DST: usize = 48;
+    const KEY_IP6: u8 = 1 << 1;
+    if KEY_LEN < 64 {
+        return;
+    }
+    let row = Row::default();
+    let program = [
+        Row {
+            next: 1,
+            advance: 14,
+            value: [0x86, 0xdd, 0, 0],
+            mask: [0xff, 0xff, 0, 0],
+            need: 54,
+            key_flags: [0, KEY_IP6],
+            sel: [6, 0, 0, 0],
+            fields: [(0, KEY_DST_MAC as u8, 14), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+            ..row
+        },
+        // Its destination is past the window: another row's, from its source's end.
+        Row {
+            state: 1,
+            next: 2,
+            advance: 24,
+            value: [UDP, 0, 0, 0],
+            mask: [0xff, 0, 0, 0],
+            fields: [
+                (6, KEY_IP_PROTO as u8, 1),
+                (8, KEY_IP6_SRC as u8, 16),
+                (0, 0, 0),
+                (0, 0, 0),
+            ],
+            ..row
+        },
+        Row {
+            flags: ROW_DONE,
+            state: 2,
+            need: 20,
+            fields: [
+                (0, KEY_IP6_DST as u8, 16),
+                (16, KEY_SRC_PORT as u8, 4),
+                (0, 0, 0),
+                (0, 0, 0),
+            ],
+            ..row
+        },
+    ];
+    let addr = |last: u8| {
+        let mut a = [0; 16];
+        a[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        a[15] = last;
+        a
+    };
+    let udp6 = |src: u8, dst: u8, port: u16| {
+        let mut ip = vec![0x60, 0, 0, 0, 0, 16, UDP, 64];
+        ip.extend(addr(src));
+        ip.extend(addr(dst));
+        ip.extend(4000_u16.to_be_bytes());
+        ip.extend(port.to_be_bytes());
+        ip.extend([0, 16, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        frame(A, 0x86dd, &ip)
+    };
+    let mut esw = Esw::new();
+    esw.write_program(&program);
+    esw.commit([12, 13, 0, 0]);
+    let rule = Rule::default()
+        .ingress(1)
+        .field(KEY_FLAGS2, &[KEY_IP6])
+        .field(KEY_IP6_SRC, &addr(1))
+        .field(KEY_IP6_DST, &addr(2))
+        .field(KEY_DST_PORT, &53_u16.to_be_bytes());
+    esw.install(0, &rule.forward(0));
+    let hit = udp6(1, 2, 53);
+    assert_eq!(esw.host[0].send(&hit), std::slice::from_ref(&hit));
+    for (f, why) in [
+        (udp6(3, 2, 53), "another source"),
+        (udp6(1, 3, 53), "another destination"),
+        (udp6(1, 2, 54), "another port"),
+    ] {
+        assert!(esw.host[0].send(&f).is_empty(), "{why}");
+        assert_eq!(esw.packet_in(), Some((1, f)), "{why}");
+    }
 }

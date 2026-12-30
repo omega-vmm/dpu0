@@ -23,4 +23,8 @@ addrmap dpu0_ecpf_regs {
         field { sw = r; hw = w; } ROWS[15:0];
         field { sw = r; hw = w; } STEPS[31:16];
     } PARSER @ 0x54;
+    reg {
+        desc = "The bytes of a frame's key, and so of a rule's key and of its mask.";
+        field { sw = r; hw = w; } BYTES[15:0];
+    } KEY @ 0x58;
 };

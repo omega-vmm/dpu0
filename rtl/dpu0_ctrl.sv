@@ -6,15 +6,15 @@
 //         (dpu0_parser)
 //   1     command: SET, DEL or READ, or CLASS_PARSER's COMMIT
 //   2-3   entry, but for SET of a connection
-// and for SET, a rule, 72 bytes in all:
+// and for SET, a rule, 8 bytes and twice the key's KEY_LEN in all:
 //   4     action: ACTION_FORWARD, ACTION_DROP or ACTION_CT
 //   5     ACTION_CT's chain
 //   6-7   ACTION_FORWARD's vports, bit v vport v's; ACTION_CT's zone
-//   8-39  key (dpu0_pkg)            40-71 mask
-// or a connection, 40 bytes in all:
+//   8     key (dpu0_pkg), KEY_LEN bytes, then its mask, as many
+// or a connection, 8 bytes and KEY_LEN in all:
 //   4     CONN_REPLY if its tuple is its reply's
 //   6-7   zone
-//   8-39  key, whose IPv4 protocol, addresses and ports are its tuple
+//   8     key, whose IPv4 protocol, addresses and ports are its tuple
 // or a row of the parser's program (row_t), 36 bytes in all:
 //   4     ROW_DONE | ROW_SLOW | ROW_IHL
 //   5     state                     6     next
@@ -76,7 +76,7 @@ module dpu0_ctrl
   localparam logic [7:0] VIRTIO_NET_OK = 8'd0, VIRTIO_NET_ERR = 8'd1;
   localparam logic [7:0] ROW_DONE = 8'h01, ROW_SLOW = 8'h02, ROW_IHL = 8'h04;
   localparam int ROW_LEN = 36, COMMIT_LEN = 8;
-  localparam int HEAD_LEN = 4, SET_LEN = 72, CONN_LEN = 40;
+  localparam int HEAD_LEN = 4, SET_LEN = 8 + 2 * KEY_LEN, CONN_LEN = 8 + KEY_LEN;
   localparam int READ_LEN = 16, PLACE_LEN = 2;
   localparam int BEATS = (8 * SET_LEN + DATA_W - 1) / DATA_W;
 
@@ -143,9 +143,9 @@ module dpu0_ctrl
       if (b(4 + i) >= 8'(PARSE_WINDOW)) sel_ok = 1'b0;
     end
     for (int i = 0; i < PARSE_FIELDS; i++) begin
-      row.fields[i] = field(b(24 + 3*i)[4:0], b(25 + 3*i)[4:0], b(26 + 3*i)[5:0]);
+      row.fields[i] = field(b(24 + 3*i)[4:0], b(25 + 3*i)[KEY_AW-1:0], b(26 + 3*i)[5:0]);
       if (b(24 + 3*i) >= 8'(PARSE_WINDOW) || b(25 + 3*i) >= 8'(KEY_LEN) ||
-          b(26 + 3*i) > 8'(KEY_LEN) ||
+          b(26 + 3*i) > 8'(PARSE_WINDOW) ||
           9'(b(24 + 3*i)) + 9'(b(26 + 3*i)) > 9'(PARSE_WINDOW) ||
           9'(b(25 + 3*i)) + 9'(b(26 + 3*i)) > 9'(KEY_LEN)) row_ok = 1'b0;
     end
@@ -171,7 +171,7 @@ module dpu0_ctrl
                  command == COMMIT ? OP_COMMIT : OP_READ;
     cmd.entry  = entry;
     cmd.key    = cmd_q[8*8+:KEY_W];
-    cmd.mask   = cmd_q[8*40+:KEY_W];
+    cmd.mask   = cmd_q[8*(8+KEY_LEN)+:KEY_W];
     cmd.zone   = vports;
     cmd.reply  = (flags & CONN_REPLY) != '0;
     cmd.action = '{
