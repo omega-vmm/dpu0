@@ -55,6 +55,8 @@ MIN_OFFLOADED = PINGS - 2
 
 # The machine's echo, by UDP and TCP, on the host end of the chip's tap.
 ECHO = ("198.18.0.1", 7007)
+# The addresses of the machine and of the host's PF, by their ports.
+ADDRESSES = [ECHO[0], "198.18.0.2"]
 # The host's messages to it by each, a gap in seconds apart, over longer than
 # conntrack takes to offload a connection.
 MESSAGES = 40
@@ -330,6 +332,12 @@ def learn_until_done(reps, install):
     return learned
 
 
+def seen_by(reps):
+    """How many frames took the slow path, for a check that fails."""
+    frames = [attr(Path("/sys/class/net") / ifc / "statistics/rx_packets") for ifc in reps]
+    return f"{frames[0]} and {frames[1]} frames took the slow path"
+
+
 def no_warning():
     if int(attr(Path("/proc/sys/kernel/tainted"))) & TAINTS:
         raise Failure("the kernel warned:\n" + output("dmesg"))
@@ -349,7 +357,7 @@ def route_ecpf():
     dev, reps, program = p4_load("router")
     # What is to run out of TTL, or is none of IPv4's, takes the slow path.
     program.set("filter", {"ipv4.isValid()": 1, "ipv4.ttl": ("0", "0xfe")}, "to_slow_path", priority=1)
-    match = [{"ipv4.isValid()": 1, "ipv4.dst": f"198.18.0.{1 + port}"} for port in range(2)]
+    match = [{"ipv4.isValid()": 1, "ipv4.dst": address} for address in ADDRESSES]
 
     def install(learned):
         for mac, port in learned.items():
@@ -359,7 +367,8 @@ def route_ecpf():
     for port, to in enumerate(["the uplink", "the host's PF"]):
         frames = program.count("neighbour", match[port])[0]
         what = f"the P4 router forwarded {frames} frames to {to}"
-        ensure(frames >= MIN_OFFLOADED + ROUTED_PINGS, f"{what}, not {MIN_OFFLOADED + ROUTED_PINGS}")
+        ensure(frames >= MIN_OFFLOADED + ROUTED_PINGS, 
+               f"{what}, not {MIN_OFFLOADED + ROUTED_PINGS}: learned {learned}, {seen_by(reps)}")
         say(f"ok {what}")
     # By a route instead, whose edit is a neighbour's until that goes.
     for mac, port in learned.items():
@@ -389,7 +398,8 @@ def p4_ecpf():
         counts[port] += program.count("mac", {"vlan.vid": 0, "eth.dst": mac})[0]
     for port, to in enumerate(["the uplink", "the host's PF"]):
         what = f"the P4 table of MAC addresses forwarded {counts[port]} frames to {to}"
-        ensure(counts[port] >= MIN_OFFLOADED, f"{what}, not {MIN_OFFLOADED}")
+        ensure(counts[port] >= MIN_OFFLOADED,
+               f"{what}, not {MIN_OFFLOADED}: learned {learned}, {seen_by(reps)}")
         say(f"ok {what}")
 
     # An entry of the access list goes before it, and one gone is no more.
@@ -414,9 +424,10 @@ def p4_ecpf():
 
 def learn(install, reps, learned, failed, done):
     """Until `done`, passes each frame from one of `reps` out of the other, and
-    has its source in `learned`, by its port. `install` puts them in a table
-    once each port has one: a frame to an address there is not seen here, and
-    nor would its source be."""
+    has the MAC addresses of the machine and the host in `learned`, by their
+    ports. `install` puts them in a table once it has both: a frame to one
+    there is not seen here, and nor would its source be. It does so once, as an
+    entry set again counts from 0, and for no other address that is seen."""
     ports = []
     for ifc in reps:
         s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
@@ -429,7 +440,9 @@ def learn(install, reps, learned, failed, done):
             for s in select.select(ports, [], [], 0.1)[0]:
                 frame, port = s.recv(2048), ports.index(s)
                 mac = frame[6:12].hex(":")
-                if mac not in learned and not frame[6] & 1:
+                # The sender's IPv4 address, of ARP or of IPv4 itself.
+                at = {b"\x08\x06": 28, b"\x08\x00": 26}.get(frame[12:14])
+                if at and frame[at : at + 4] == socket.inet_aton(ADDRESSES[port]) and port not in learned.values():
                     learned[mac] = port
                     if set(learned.values()) == {0, 1}:
                         install(learned)
