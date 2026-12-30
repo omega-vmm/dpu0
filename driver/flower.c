@@ -297,28 +297,26 @@ struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 class, u8 command, u16 index)
 	return c;
 }
 
-static int dpu_table_write(struct dpu *dpu, u16 index,
-			   const struct dpu_rule *r)
+int dpu_table_write(struct dpu *dpu, u16 index, const struct dpu_rule *r)
 {
 	struct dpu_cmd *c = dpu_cmd(dpu, DPU_CLASS_TABLE, DPU_SET, index);
 
 	c->action = r->action;
 	c->chain = r->chain;
 	c->vports = cpu_to_le16(r->vports);
-	memcpy(c->match, r->key, KEY_LEN);
-	memcpy(c->match + dpu->key_len, r->mask, KEY_LEN);
+	memcpy(c->match, r->key, dpu->key_len);
+	memcpy(c->match + dpu->key_len, r->mask, dpu->key_len);
 	return dpu_ctrl(dpu, DPU_CMD_MATCH + 2 * dpu->key_len, 0);
 }
 
-static int dpu_clear(struct dpu *dpu, u8 class, u16 index)
+int dpu_clear(struct dpu *dpu, u8 class, u16 index)
 {
 	dpu_cmd(dpu, class, DPU_DEL, index);
 	return dpu_ctrl(dpu, DPU_CMD_HEAD, 0);
 }
 
 /* The counts of entry `index` of the table of `class`. */
-static int dpu_counts(struct dpu *dpu, u8 class, u16 index, u64 *packets,
-		      u64 *bytes)
+int dpu_counts(struct dpu *dpu, u8 class, u16 index, u64 *packets, u64 *bytes)
 {
 	struct dpu_counters *c = &dpu->ctrl_buf->counters;
 	int err;
@@ -353,8 +351,8 @@ static int dpu_rule_move(struct dpu *dpu, u16 from, u16 to)
 	return 0;
 }
 
-static struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
-				      u16 *index)
+struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
+			       u16 *index)
 {
 	u16 i;
 
@@ -372,7 +370,7 @@ static struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
  * that order, so if none is free there, the nearest free entry is moved to
  * it, the rules between moving one entry towards where it was.
  */
-static int dpu_rule_place(struct dpu *dpu, u32 prio)
+int dpu_rule_place(struct dpu *dpu, u32 prio)
 {
 	int first = 0, last = dpu->entries - 1, i, j, err;
 
@@ -498,8 +496,8 @@ static int dpu_conn_reply(struct flow_rule *rule, bool *reply)
 	return 0;
 }
 
-static struct dpu_conn *dpu_conn_find(struct dpu *dpu, unsigned long cookie,
-				      u16 *index)
+struct dpu_conn *dpu_conn_find(struct dpu *dpu, unsigned long cookie,
+			       u16 *index)
 {
 	u16 i;
 
@@ -708,7 +706,7 @@ static int dpu_flower_replace(struct dpu_port *port, struct flow_cls_offload *f)
 
 	mutex_lock(&dpu->table_lock);
 	if (dpu->program[0]) {
-		NL_SET_ERR_MSG_MOD(extack, "the eSwitch's parser has a program loaded, whose key is not flower's");
+		NL_SET_ERR_MSG_MOD(extack, "the eSwitch has a P4 program loaded, whose key is not flower's");
 		err = -EOPNOTSUPP;
 		goto out;
 	}

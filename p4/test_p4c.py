@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """dpu0-p4c's tests: python3 p4/test_p4c.py. They take p4c, as it does.
 
-A program compiled must give a frame the key that its P4 does. Random frames
-go through both: the P4 by p4c's JSON, a header and a select at a time, and
-the rows as rtl/dpu0_parser.sv takes them. The RTL's own tests load what is
+A program compiled must give a frame the key that its P4 does, and have it go
+where that does. Random frames go through both, and through tables of random
+entries: the P4 by p4c's JSON, a header, a select and a table at a time, and
+the chip's as rtl/dpu0_parser.sv and rtl/dpu0_classify.sv take them. The RTL's own tests load what is
 compiled here (tests/flow.rs), so that the model is the chip's."""
 
 import importlib.machinery
 import importlib.util
 import random
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import dpu0_tables
+
 loader = importlib.machinery.SourceFileLoader("p4c", str(HERE / "dpu0-p4c"))
 p4c = importlib.util.module_from_spec(importlib.util.spec_from_loader("p4c", loader))
 loader.exec_module(p4c)
@@ -131,6 +136,98 @@ class P4:
             else:
                 state = None
         return bytes(frame), fields
+
+
+CPU = "cpu"
+
+
+def ports(vports):
+    return tuple(v for v in range(16) if vports >> v & 1)
+
+
+def lookups(key, rules, keysets, exact):
+    """Where the chip sends a frame of `key`: `rules` are the flow table's,
+    first to last, each a head and {byte: (value, mask)}, and `exact` a dict
+    by a table's number and a value's bytes."""
+
+    def ternary(key):
+        for head, match in rules:
+            if all((key[b] ^ v) & m == 0 for b, (v, m) in match.items()):
+                return head
+        return None
+
+    key = bytearray(key)
+    head = ternary(key)
+    if head is None:
+        return CPU
+    if head[0] & 15 != dpu0_tables.EXACT:
+        return ports(head[2] | head[3] << 8)
+    value = bytes(key[b] & m for b, m in keysets[head[0] >> 4] or [])
+    found = exact.get((head[2] | head[3] << 8, value))
+    if found and found[0] != dpu0_tables.NEXT:
+        return ports(found[1])
+    key[dpu0_tables.KEY_CHAIN] = head[1]
+    key[dpu0_tables.KEY_STATE] = found[1] if found else 0
+    head = ternary(key)
+    if head is None or head[0] & 15 == dpu0_tables.EXACT:
+        return CPU
+    return ports(head[2] | head[3] << 8)
+
+
+class Ingress:
+    """The ingress of p4c's JSON, and entries of its tables: each a match by
+    field, an action, its parameters and a priority."""
+
+    def __init__(self, bmv2):
+        (pipe,) = [p for p in bmv2["pipelines"] if p["name"] == "ingress"]
+        self.first = pipe["init_table"]
+        self.tables = {t["name"]: t for t in pipe["tables"]}
+        self.actions = {a["id"]: a for a in bmv2["actions"]}
+        self.widths = {
+            (h["name"], f[0]): f[1]
+            for h in bmv2["headers"]
+            for t in bmv2["header_types"] if t["name"] == h["header_type"]
+            for f in t["fields"]
+        }
+        self.entries = {name: [] for name in self.tables}
+
+    def width(self, target):
+        if target[1] == p4c.VALID:
+            return 1
+        return 8 if target[1] == "ingress_port" else self.widths[tuple(target)]
+
+    def run(self, fields):
+        """Where a frame of `fields` goes."""
+        fields, name, to = dict(fields), self.first, CPU
+        while name is not None:
+            t = self.tables[name]
+            at = [fields.get(tuple(k["target"]), 0) for k in t["key"]]
+            hits = [
+                e for e in self.entries[name]
+                if all((a ^ v) & m == 0 for a, (v, m) in zip(at, e["match"]))
+            ]
+            if hits:
+                e = max(hits, key=lambda e: e["priority"])
+                action, data = e["action"], e["data"]
+            else:
+                d = t["default_entry"]
+                action, data = self.actions[d["action_id"]], [int(v, 16) for v in d["action_data"]]
+            for p in action["primitives"]:
+                args = p["parameters"]
+                if p["op"] == "exit":
+                    return to
+                if p["op"] == "mark_to_drop":
+                    to = ()
+                    continue
+                v = args[1]
+                v = data[v["value"]] if v["type"] == "runtime_data" else int(v["value"], 16)
+                if args[0]["value"][1] == "egress_spec":
+                    to = (v,)
+                else:
+                    fields[tuple(args[0]["value"])] = v
+            by = t["next_tables"]
+            name = by["__HIT__" if hits else "__MISS__"] if "__HIT__" in by else by[action["name"]]
+        return to
 
 
 HEADERS = """
@@ -272,6 +369,114 @@ BAD = {
 }
 
 
+def switch(body):
+    """A program of an Ethernet header, IPv4's, and the ingress `body`."""
+    states = """state start { p.extract(hdr.eth); transition select(hdr.eth.type) {
+        0x0800: ipv4; default: accept; } }
+        state ipv4 { p.extract(hdr.ipv4); transition accept; }"""
+    text = source(states, [])
+    at = text.index("control Pipe")
+    return text[:at].replace("struct metadata {}", "struct metadata { bit<6> tag; bit<16> wide; }") + f"""
+control Pipe(inout headers hdr, inout metadata meta, inout standard_metadata_t std) {{
+    action to(bit<9> port) {{ std.egress_spec = port; }}
+    action to_exit(bit<9> port) {{ std.egress_spec = port; exit; }}
+    action to_2() {{ std.egress_spec = 2; }}
+    action drop() {{ mark_to_drop(std); }}
+    action drop_exit() {{ mark_to_drop(std); exit; }}
+    action on() {{}}
+    action mark(bit<6> tag) {{ meta.tag = tag; }}
+    action mark_9() {{ meta.tag = 9; }}
+    action widen(bit<16> w) {{ meta.wide = w; }}
+    action rewrite(bit<48> a) {{ hdr.eth.dst = a; }}
+    {body}
+}}
+V1Switch(Parse(), None(), Pipe(), Out(), None(), Deparse()) main;
+"""
+
+
+IN = "std.ingress_port"
+ACL = "table acl { key = { std.ingress_port: ternary; hdr.ipv4.dst: ternary; }"
+MAC = "table mac { key = { hdr.eth.dst: exact; std.ingress_port: exact; }"
+LAST = "table last { key = { meta.tag: ternary; std.ingress_port: ternary; }"
+
+# Each an ingress, and places that enough of its frames must go.
+TABLES = {
+    "one ternary": (
+        ACL + "actions = { to; drop; on; to_2; } default_action = to_2(); } apply { acl.apply(); }",
+        [(2,), (), CPU],
+    ),
+    "one of prefixes, the longest first": (
+        "table route { key = { hdr.ipv4.dst: lpm; } actions = { to; drop; } "
+        "default_action = drop(); } apply { route.apply(); }",
+        [(), (0,), (1,)],
+    ),
+    "one exact, its default a drop": (
+        MAC + "actions = { to; drop; on; } default_action = drop(); } apply { mac.apply(); }",
+        [(), (1,), CPU],
+    ),
+    "one exact, its default nothing": (
+        MAC + "actions = { to; drop; } } apply { mac.apply(); }", [(), (1,), CPU],
+    ),
+    "a ternary, and an exact by its hit": (
+        ACL + "actions = { on; drop_exit; } default_action = drop_exit(); }"
+        + MAC + "actions = { to; on; to_2; } default_action = to_2(); }"
+        + "apply { if (acl.apply().hit) { mac.apply(); } }",
+        [(), (2,), CPU],
+    ),
+    "all three, a tag between, and an exit": (
+        ACL + "actions = { on; to_exit; drop; } default_action = on(); }"
+        + MAC + "actions = { mark; mark_9; to; } default_action = mark(0); }"
+        + LAST + "actions = { to; drop; on; } default_action = to(3); }"
+        + "apply { switch (acl.apply().action_run) { on: { switch (mac.apply().action_run) {"
+          "to: {} default: { last.apply(); } } } } }",
+        [(), (0,), (1,), (3,), CPU],
+    ),
+    "two ternary, no exact between": (
+        ACL + "actions = { on; drop; to; } default_action = on(); }"
+        + "table last { key = { hdr.eth.dst: ternary; } actions = { to; drop; } }"
+        + "apply { switch (acl.apply().action_run) { on: { last.apply(); } } }",
+        [(), (0,), CPU],
+    ),
+    "two exact": (
+        MAC + "actions = { on; to; } default_action = on(); }"
+        + "table last { key = { hdr.ipv4.src: exact; } actions = { to; drop; } default_action = drop(); }"
+        + "apply { switch (mac.apply().action_run) { on: { last.apply(); } } }",
+        [(), (0,), (1,)],
+    ),
+    "one of two exact, by the action of a ternary": (
+        ACL + "actions = { on; mark_none; drop; } default_action = drop(); }"
+        + MAC + "actions = { to; drop; } default_action = drop(); }"
+        + "table other { key = { hdr.ipv4.src: exact; } actions = { to; on; } default_action = to(2); }"
+        + "apply { switch (acl.apply().action_run) { on: { mac.apply(); }"
+          "mark_none: { other.apply(); } } }",
+        [(), (0,), (2,)],
+    ),
+}
+TABLES = {k: (("action mark_none() {}" if "mark_none" in b else "") + b, s) for k, (b, s) in TABLES.items()}
+
+BAD_TABLES = {
+    "forwards or drops, and then": (
+        ACL + "actions = { to; } }" + MAC + "actions = { to; } } apply { acl.apply(); mac.apply(); }"
+    ),
+    "fourth table": (
+        ACL + "actions = { on; } }" + MAC + "actions = { on; } }"
+        + LAST + "actions = { on; } } table four { key = { hdr.eth.src: exact; } actions = { to; } }"
+        + "apply { acl.apply(); mac.apply(); last.apply(); four.apply(); }"
+    ),
+    "rewrites eth.dst": ACL + "actions = { rewrite; } } apply { acl.apply(); }",
+    "only a table in the exact table": (
+        ACL + "actions = { mark; } }" + LAST + "actions = { to; } } apply { acl.apply(); last.apply(); }"
+    ),
+    "of 8 bits at most": MAC + "actions = { widen; } } apply { mac.apply(); }",
+    "to other than 0": (
+        MAC + "actions = { mark; } default_action = mark(1); }" + LAST
+        + "actions = { to; } } apply { mac.apply(); last.apply(); }"
+    ),
+    "an if other than": ACL + "actions = { to; } } apply { if (hdr.ipv4.isValid()) { acl.apply(); } }",
+    "a range match": "table r { key = { hdr.ipv4.ttl: range; } actions = { to; } } apply { r.apply(); }",
+}
+
+
 def frontend(text):
     with tempfile.TemporaryDirectory(dir=HERE) as d:
         path = Path(d) / "t.p4"
@@ -280,14 +485,80 @@ def frontend(text):
 
 
 class Test(unittest.TestCase):
-    def equal(self, bmv2, sizes):
+    def fill(self, ingress, tables, frames, rng):
+        """Random entries, of values that `frames` have, for the P4 and as the
+        chip has them."""
+        rules, exact = [], {}
+        for name, t in ingress.tables.items():
+            ingress.entries[name] = []
+            seen = set()
+            most = 40 if all(k["match_type"] == "exact" for k in t["key"]) else 12
+            for n in range(rng.choice([0, 3, most, most])):
+                fields, match, given = rng.choice(frames), [], {}
+                for k in t["key"]:
+                    width = ingress.width(k["target"])
+                    whole = (1 << width) - 1
+                    v = fields.get(tuple(k["target"]), rng.getrandbits(min(width, 2)))
+                    m = whole
+                    if k["match_type"] == "lpm":
+                        bits = rng.randrange(width + 1)
+                        m = whole >> bits ^ whole
+                    elif k["match_type"] == "ternary":
+                        m = rng.choice([0, 0, whole, rng.getrandbits(width)])
+                    match.append((v & m, m))
+                    as_given = v if k["match_type"] == "exact" else (v, m)
+                    given[k["name"].replace(p4c.VALID, "isValid()")] = (
+                        (v, bits) if k["match_type"] == "lpm" else as_given
+                    )
+                if tuple(match) in seen:
+                    continue
+                seen.add(tuple(match))
+                action = ingress.actions[rng.choice(t["action_ids"])]
+                data = [rng.randrange(4) for _ in action["runtime_data"]]
+                kinds = {k["match_type"] for k in t["key"]}
+                priority = 1 + n
+                if kinds & {"lpm"} and "ternary" not in kinds:
+                    priority = sum(bin(m).count("1") for (_, m), k in zip(match, t["key"])
+                                   if k["match_type"] == "lpm")
+                ingress.entries[name].append(
+                    {"match": match, "action": action, "data": data, "priority": priority})
+                kind, order, head, bits = dpu0_tables.entry(
+                    tables.info, name, given, action["name"], data, priority)
+                if kind == "ternary":
+                    rules.append((order, head, bits))
+                else:
+                    value = bytes(bits[b][0] for b in range(len(bits)))
+                    exact[head[2] | head[3] << 8, value] = head
+        rules.sort(key=lambda r: r[0])
+        rules = [r[1:] for r in rules]
+        rules += [(r["head"], {b: (v, 0xFF) for b, v in r["match"]}) for r in tables.static]
+        return rules, exact
+
+    def goes_alike(self, bmv2, tables, frames, rng):
+        """Each of `frames`, fields and a key, goes where its P4 has it."""
+        ingress, went = Ingress(bmv2), {}
+        for _ in range(100):
+            # Few enough frames that many are an entry's own.
+            some = rng.sample(frames, 25)
+            rules, exact = self.fill(ingress, tables, [f for f, _ in some], rng)
+            for fields, key in some + rng.sample(frames, 25):
+                want = ingress.run(fields)
+                self.assertEqual(lookups(key, rules, tables.keysets, exact), want, f"{fields}")
+                went[want] = went.get(want, 0) + 1
+        return went
+
+    def equal(self, bmv2, sizes, exact_bytes=16):
         program = p4c.Compiler(bmv2, *sizes).compile()
+        tables = dpu0_tables.Tables(bmv2, program.layout, exact_bytes)
+        frames = []
         p4, rng = P4(bmv2), random.Random(1)
         seen = {}
         for _ in range(FRAMES):
             frame = rng.randbytes(rng.choice([rng.randrange(1, 80), 64, 64, 1514]))
             frame, fields = p4.run(frame[:80], rng, 0.9)
-            key = chip(program, frame, sizes[2], sizes[0])
+            key = bytearray(chip(program, frame, sizes[2], sizes[0]))
+            key[0] = rng.randrange(4)
+            frames.append((fields | {("standard_metadata", "ingress_port"): key[0]}, bytes(key)))
             for name, byte, bit, width in program.layout:
                 if name == "standard_metadata.ingress_port":
                     continue
@@ -299,22 +570,34 @@ class Test(unittest.TestCase):
                 seen.setdefault(name, set()).add((header, p4c.VALID) in fields)
         for name, had in seen.items():
             self.assertIn(True, had, f"no frame had {name}")
-        return program
+        return program, tables, self.goes_alike(bmv2, tables, frames, rng)
 
     def test_the_programs_here(self):
         for path in sorted(HERE.glob("*.p4")):
             with self.subTest(path.name):
                 bmv2 = p4c.frontend(path)
-                program = self.equal(bmv2, p4c.sizes("400g"))
-                built = path.with_suffix(".p4b")
-                self.assertEqual(built.read_bytes(), p4c.image(program, path.stem), "stale")
-                layout = "".join(" ".join(map(str, f)) + "\n" for f in program.layout)
-                self.assertEqual(built.with_suffix(".key").read_text(), layout, "stale")
+                program, tables, _ = self.equal(bmv2, *p4c.sizes("400g"))
+                for file, data in p4c.files(program, tables, path.with_suffix(".p4b")).items():
+                    self.assertEqual(file.read_bytes(), data, f"{file.name} is stale")
 
     def test_programs_of_every_kind(self):
         for name, (states, keys) in GOOD.items():
             with self.subTest(name):
-                self.equal(frontend(source(states, keys)), (32, 32, 4))
+                self.equal(frontend(source(states, keys)), (32, 32, 4), 32)
+
+    def test_tables_of_every_kind(self):
+        for name, (body, some) in TABLES.items():
+            with self.subTest(name):
+                _, _, went = self.equal(frontend(switch(body)), (64, 32, 4), 40)
+                self.assertGreater(min(went.get(to, 0) for to in some), 50, f"{went}")
+
+    def test_tables_the_chip_cannot_have_are_refused(self):
+        for why, body in BAD_TABLES.items():
+            with self.subTest(why):
+                bmv2 = frontend(switch(body))
+                program = p4c.Compiler(bmv2, 64, 32, 4).compile()
+                with self.assertRaisesRegex(p4c.Error, why):
+                    dpu0_tables.Tables(bmv2, program.layout, 40)
 
     def test_what_the_chip_cannot_do_is_refused(self):
         for why, (states, keys) in BAD.items():

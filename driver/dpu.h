@@ -109,6 +109,7 @@
 #define DPU_CLASS_TABLE 0
 #define DPU_CLASS_EXACT 1
 #define DPU_CLASS_PARSER 2
+#define DPU_CLASS_KEYSET 3
 #define DPU_SET 0
 #define DPU_DEL 1
 #define DPU_READ 2
@@ -145,12 +146,14 @@ struct dpu_tuple {
 #define DPU_CMD_HEAD offsetof(struct dpu_cmd, action)
 #define DPU_CMD_MATCH offsetof(struct dpu_cmd, match)
 
-/* A program of the parser's, as p4/dpu0-p4c compiles it: the bytes of its
- * key and the parser's steps it takes, the first header's sel, and its rows,
- * each as a row's command has it after its head.
+/* A P4 program, as p4/dpu0-p4c compiles it: the bytes of its key and of the
+ * exact table's match and the parser's steps it takes, and the first header's
+ * sel. After it are its rows, each as a row's command has it after its head;
+ * keysets 1 and on, each exact_len of the key's bytes and then as many masks;
+ * and its nrules own rules, each its action's 4 bytes, its key and its mask.
  */
 #define DPU_PROGRAM_MAGIC "DPU0"
-#define DPU_PROGRAM_VERSION 1
+#define DPU_PROGRAM_VERSION 2
 #define DPU_ROW_LEN 32
 #define DPU_NAME_LEN 32
 
@@ -162,7 +165,39 @@ struct dpu_program {
 	__le16 steps;
 	u8 sel[4];
 	char name[DPU_NAME_LEN];
-	u8 rows[][DPU_ROW_LEN];
+	__le16 exact_len;
+	__le16 nrules;
+	u8 data[];
+} __packed;
+
+/* What root writes to the device's p4_entries, by p4/dpu0-p4ctl: an entry of
+ * the P4 program's to put in or, of the same cookie, to change, or to take
+ * out. A cookie is the writer's, and not 0. A rule, of the flow table, goes
+ * after those of a lower prio, and its head, key and mask are its command's;
+ * and an entry in the exact table has its value for a key.
+ */
+#define DPU_P4_SET 0
+#define DPU_P4_DEL 1
+
+struct dpu_p4_write {
+	u8 op;
+	u8 exact;
+	__le16 zero;
+	__le32 prio;
+	__le64 cookie;
+	u8 head[4];
+	u8 key[DPU_KEY_MAX];
+	u8 mask[DPU_KEY_MAX];
+} __packed;
+
+/* And what is read there: each place of the flow table and then of the exact
+ * table, zeros if none of the writer's is in it.
+ */
+struct dpu_p4_read {
+	__le64 cookie;
+	__le64 packets;
+	__le64 bytes;
+	__le64 exact;
 } __packed;
 
 struct dpu_counters {
@@ -251,8 +286,8 @@ struct dpu_rule {
 	bool used;
 	unsigned long cookie;
 	u32 prio;
-	u8 key[KEY_LEN];
-	u8 mask[KEY_LEN];
+	u8 key[DPU_KEY_MAX];
+	u8 mask[DPU_KEY_MAX];
 	u8 action;
 	u8 chain;
 	u16 vports;
@@ -305,8 +340,8 @@ struct dpu {
 	struct dpu_rule *rules;
 	u16 nconns;
 	struct dpu_conn *conns;
-	/* The parser's program loaded, if any: from the eSwitch's reset, it has
-	 * that of flower's key.
+	/* The P4 program loaded, if any: from the eSwitch's reset, it has that
+	 * of flower's key. The rules and connections are then its entries.
 	 */
 	char program[DPU_NAME_LEN];
 	/* The zones bound, under ct_lock. */
@@ -337,6 +372,14 @@ void dpu_ring_fini(struct dpu_ring *r, enum dma_data_direction dir);
 /* flower.c */
 int dpu_ctrl(struct dpu *dpu, size_t in, size_t out);
 struct dpu_cmd *dpu_cmd(struct dpu *dpu, u8 class, u8 command, u16 index);
+int dpu_table_write(struct dpu *dpu, u16 index, const struct dpu_rule *r);
+int dpu_clear(struct dpu *dpu, u8 class, u16 index);
+int dpu_counts(struct dpu *dpu, u8 class, u16 index, u64 *packets, u64 *bytes);
+struct dpu_rule *dpu_rule_find(struct dpu *dpu, unsigned long cookie,
+			       u16 *index);
+int dpu_rule_place(struct dpu *dpu, u32 prio);
+struct dpu_conn *dpu_conn_find(struct dpu *dpu, unsigned long cookie,
+			       u16 *index);
 int dpu_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 		 void *type_data);
 
@@ -347,6 +390,7 @@ int dpu_flash_update(struct devlink *devlink,
 int dpu_info_get(struct devlink *devlink, struct devlink_info_req *req,
 		 struct netlink_ext_ack *extack);
 
+extern const struct attribute_group *dpu_groups[];
 extern const struct net_device_ops dpu_netdev_ops;
 
 #endif

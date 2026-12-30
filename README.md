@@ -45,8 +45,8 @@ are forwarded, replicated, dropped and counted in hardware.
 | [`rtl/dpu0_tally.sv`](rtl/dpu0_tally.sv) | Half of each counter, in RAM |
 | [`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) | The controlq, and its commands |
 | [`driver/flower.c`](driver/flower.c) | tc flower and conntrack offload |
-| [`driver/program.c`](driver/program.c) | The parser's program, by devlink |
-| [`p4/`](p4) | The P4 compiler, its tests, and programs |
+| [`driver/program.c`](driver/program.c) | P4 programs, by devlink, and their entries |
+| [`p4/`](p4) | The P4 compiler, its tests, the tool for a program's entries, and programs |
 | [`tests/`](tests) | The RTL's tests, in Rust |
 | [`asic/timing.py`](asic/timing.py) | An estimate of the chip's timing in a 7 nm library, before layout, by OpenSTA, which is to be on the `PATH` |
 | [`guest/dpu0-e2e`](guest/dpu0-e2e) | The lab's check, of Open vSwitch's offload from both sides |
@@ -63,21 +63,32 @@ it in between two frames ([`rtl/dpu0_ctrl.sv`](rtl/dpu0_ctrl.sv) has their
 layout). It sees a frame's first 64 bytes, and fills a key of `KEY_BYTES`: 32,
 64 or 128, of which the driver's rules take 32.
 
-[`p4/dpu0-p4c`](p4/dpu0-p4c) compiles a P4 program's parser for it, by
+## P4
+
+[`p4/dpu0-p4c`](p4/dpu0-p4c) compiles a P4 program, for v1model, by
 [p4c](https://github.com/p4lang/p4c), which it runs in Docker if it is not
-installed, and the driver loads that:
+installed. The driver loads the program, and
+[`p4/dpu0-p4ctl`](p4/dpu0-p4ctl) puts entries in its tables:
 
 ```sh
-p4/dpu0-p4c --config 400g p4/ipv6.p4   # ipv6.p4b, and its key's layout, ipv6.key
-cp p4/ipv6.p4b /lib/firmware/          # in the DPU's OS
-devlink dev flash pci/0000:01:00.0 file ipv6.p4b
+p4/dpu0-p4c --config 400g p4/switch.p4   # switch.p4b, and its tables, switch.json
+
+# In the DPU's OS:
+cp p4/switch.p4b /lib/firmware/
+devlink dev flash pci/0000:01:00.0 file switch.p4b
+p4/dpu0-p4ctl p4/switch.json set acl ipv4.dst=10.9.0.0/16 -- drop
+p4/dpu0-p4ctl p4/switch.json set mac vlan.vid=7 eth.dst=02:00:00:00:00:0a -- forward 1
+p4/dpu0-p4ctl p4/switch.json count mac vlan.vid=7 eth.dst=02:00:00:00:00:0a
 ```
 
-What the program's tables match is what goes in the key. The driver's own rules
-are for the program from reset, so it has either them or another program, and
-its next probe puts the first back. The rest of a P4 pipeline, its tables and
-its actions, is still to come: until then only the RTL's tests put a P4
-program's rules in the flow table.
+A frame goes through up to three tables: a ternary one, one of exact matches,
+and another ternary one. Their actions forward it to a port or drop it, or go
+on to the next table, and a frame that none does either to takes the slow
+path. What the chip has no way to do, dpu0-p4c refuses, with the reason. Headers
+are not rewritten yet, and the egress and deparser are to do nothing.
+
+The driver's own rules, Open vSwitch's, are for the program from reset, so it
+has either them or a P4 program, and its next probe puts the first back.
 
 ## Its size
 

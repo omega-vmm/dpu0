@@ -86,6 +86,11 @@ msix = { vectors = 3, table-offset = 0x1000 }
 run = "dpu0-e2e host"
 links = { ecpf = "dpu0-e2e ecpf" }
 
-# The P4 programs, for the DPU's side of the check to load one.
+# The host's traffic by a P4 program, p4/switch.p4, without Open vSwitch.
+[check.p4]
+run = "dpu0-e2e p4-host"
+links = { ecpf = "dpu0-e2e p4-ecpf" }
+
+# The P4 programs and their tool, for the DPU's side of the checks.
 [guest]
 dirs = ["p4/"]

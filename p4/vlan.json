@@ -1,0 +1,82 @@
+{
+ "Pipe.acl": {
+  "kind": "ternary",
+  "chain": 0,
+  "fields": [
+   {
+    "name": "std.ingress_port",
+    "match": "ternary",
+    "byte": 0,
+    "bit": 0,
+    "width": 8
+   },
+   {
+    "name": "hdr.vlan.isValid()",
+    "match": "ternary",
+    "byte": 19,
+    "bit": 7,
+    "width": 1
+   },
+   {
+    "name": "hdr.vlan.vid",
+    "match": "ternary",
+    "byte": 6,
+    "bit": 4,
+    "width": 12
+   },
+   {
+    "name": "hdr.ipv4.isValid()",
+    "match": "ternary",
+    "byte": 19,
+    "bit": 6,
+    "width": 1
+   },
+   {
+    "name": "hdr.ipv4.proto",
+    "match": "ternary",
+    "byte": 10,
+    "bit": 0,
+    "width": 8
+   },
+   {
+    "name": "hdr.ipv4.dst",
+    "match": "ternary",
+    "byte": 2,
+    "bit": 0,
+    "width": 32
+   },
+   {
+    "name": "hdr.ports.isValid()",
+    "match": "ternary",
+    "byte": 19,
+    "bit": 5,
+    "width": 1
+   },
+   {
+    "name": "hdr.ports.dst",
+    "match": "ternary",
+    "byte": 8,
+    "bit": 0,
+    "width": 16
+   }
+  ],
+  "actions": {
+   "Pipe.forward": {
+    "params": [
+     [
+      "port",
+      9
+     ]
+    ],
+    "does": "forward",
+    "value": {
+     "param": 0
+    }
+   },
+   "Pipe.drop": {
+    "params": [],
+    "does": "drop"
+   }
+  }
+ }
+}

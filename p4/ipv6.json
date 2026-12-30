@@ -1,0 +1,75 @@
+{
+ "Pipe.acl": {
+  "kind": "ternary",
+  "chain": 0,
+  "fields": [
+   {
+    "name": "std.ingress_port",
+    "match": "ternary",
+    "byte": 0,
+    "bit": 0,
+    "width": 8
+   },
+   {
+    "name": "hdr.ipv6.isValid()",
+    "match": "ternary",
+    "byte": 19,
+    "bit": 7,
+    "width": 1
+   },
+   {
+    "name": "hdr.ipv6.next",
+    "match": "ternary",
+    "byte": 4,
+    "bit": 0,
+    "width": 8
+   },
+   {
+    "name": "hdr.ipv6.src",
+    "match": "ternary",
+    "byte": 20,
+    "bit": 0,
+    "width": 128
+   },
+   {
+    "name": "hdr.ipv6.dst",
+    "match": "ternary",
+    "byte": 36,
+    "bit": 0,
+    "width": 128
+   },
+   {
+    "name": "hdr.ports.isValid()",
+    "match": "ternary",
+    "byte": 19,
+    "bit": 6,
+    "width": 1
+   },
+   {
+    "name": "hdr.ports.dst",
+    "match": "ternary",
+    "byte": 2,
+    "bit": 0,
+    "width": 16
+   }
+  ],
+  "actions": {
+   "Pipe.forward": {
+    "params": [
+     [
+      "port",
+      9
+     ]
+    ],
+    "does": "forward",
+    "value": {
+     "param": 0
+    }
+   },
+   "Pipe.drop": {
+    "params": [],
+    "does": "drop"
+   }
+  }
+ }
+}

@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""dpu0-p4c PROGRAM.p4: compiles a P4 program's parser for dpu0's.
+"""dpu0-p4c PROGRAM.p4: compiles a P4 program for dpu0.
 
 p4c's BMv2 back end reads the program, for v1model, and this takes its JSON:
 from p4c-bm2-ss if that is on the PATH, or else from P4C's image in Docker. A
 .json PROGRAM is taken as that JSON. Beside the program, or at -o, go
 
-  NAME.p4b  the parser's program, which `devlink dev flash` has the driver
-            load: a header (HEAD) and its rows, each as bytes 4 to 35 of a
-            row's command (rtl/dpu0_ctrl.sv)
-  NAME.key  where a frame's key has each field that the ingress's tables
-            match: the field, the key's byte it starts in, the bit of that,
-            0 the most significant, and its width in bits
+  NAME.p4b   the program, which `devlink dev flash` has the driver load: a
+             header (HEAD); the parser's rows, each as bytes 4 to 35 of a
+             row's command (rtl/dpu0_ctrl.sv); keysets 1 to 3, each the key's
+             bytes that a value's are and then the bits of each; and the
+             rules of the program's own, its tables' defaults, each the four
+             bytes of its action, its key and its mask
+  NAME.key   where a frame's key has each field that the ingress's tables
+             match: the field, the key's byte it starts in, the bit of that,
+             0 the most significant, and its width in bits
+  NAME.json  its tables, for dpu0-p4ctl to put entries in
 
 A parser's state extracts headers of fixed length, and selects by at most
 four bytes of one of them. The last may be followed by a varbit, skipped, by
@@ -20,7 +24,9 @@ isValid() if that is. One past a frame's first 64 bytes is as if the frame
 ended before it. What the chip has no way to do is an error, as is a program
 too long for it, by ohm.toml's sizes, or --config's.
 
-The tables, the actions and the deparser are not compiled yet."""
+The tables are the ingress's, up to three that a frame goes through, whose
+actions forward or drop it (dpu0_tables.py). What rewrites a header is not
+compiled yet, and so the egress and the deparser are to do nothing."""
 
 import argparse
 import json
@@ -31,6 +37,9 @@ import tomllib
 from collections import namedtuple
 from pathlib import Path
 from shutil import which
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dpu0_tables import KEY_CHAIN, KEY_STATE, KEYSETS, Error, Tables
 
 P4C = "p4lang/p4c@sha256:902b9000d35e3ebade26b87c33769691ff53c781b605b7b2ec7a62da34bfe17a"
 
@@ -47,20 +56,17 @@ ROW_DONE, ROW_IHL = 1 << 0, 1 << 2
 # connection's state; and its two of flags, of which KEY_L4 is conntrack's.
 KEY_VPORT = 0
 FLAG_BYTES = (1, 19)
-RESERVED = {KEY_VPORT, 17, 18, *FLAG_BYTES}
+RESERVED = {KEY_VPORT, KEY_CHAIN, KEY_STATE, *FLAG_BYTES}
 FLAGS = [(19, 1 << b) for b in range(8)] + [(1, 1 << b) for b in range(8) if b != 1]
 
 # .p4b's header: magic, version, rows, the key's bytes and the parser's steps
-# it takes, the first header's sel, and the program's name.
-HEAD = struct.Struct("<4sHHHH4s32s")
-MAGIC, VERSION = b"DPU0", 1
+# it takes, the first header's sel, the program's name, the exact table's bytes
+# it takes, and its own rules.
+HEAD = struct.Struct("<4sHHHH4s32sHH")
+MAGIC, VERSION = b"DPU0", 2
 
 DONE = None
 VALID = "$valid$"
-
-
-class Error(Exception):
-    pass
 
 
 Row = namedtuple("Row", "flags state next advance value mask need key_flags sel fields")
@@ -82,12 +88,23 @@ def pack(row):
     )
 
 
-def image(program, name):
-    head = HEAD.pack(
-        MAGIC, VERSION, len(program.rows), program.key_bytes, program.steps,
-        bytes(program.sel), name.encode()[:31],
+def image(program, tables, name):
+    exact = max([0, *[len(k) for k in tables.keysets[1:]]])
+    # The driver's rules have the chain and the state in theirs.
+    key = max(program.key_bytes, KEY_STATE + 1)
+    out = HEAD.pack(
+        MAGIC, VERSION, len(program.rows), key, program.steps, bytes(program.sel),
+        name.encode()[:31], exact, len(tables.static),
     )
-    return head + b"".join(pack(r) for r in program.rows)
+    out += b"".join(pack(r) for r in program.rows)
+    for picks in [*tables.keysets[1:], *[[]] * (KEYSETS - len(tables.keysets))]:
+        picks = [*picks, *[(0, 0)] * (exact - len(picks))]
+        out += bytes(b for b, _ in picks) + bytes(m for _, m in picks)
+    for rule in tables.static:
+        match = dict(rule["match"])
+        out += bytes(rule["head"]) + bytes(match.get(b, 0) for b in range(key))
+        out += bytes(0xFF if b in match else 0 for b in range(key))
+    return out
 
 
 def evaluate(e, field):
@@ -169,6 +186,8 @@ class Compiler:
                     header, field = key["target"]
                     if header == "standard_metadata" and field == "ingress_port":
                         self.port = True
+                    elif header == "scalars":
+                        pass  # the tables' to pass on, not the parser's
                     elif header not in self.bits:
                         raise Error(f"{table['name']} matches {key['name']}, which is no header's")
                     elif field == VALID:
@@ -514,12 +533,13 @@ class Compiler:
 
 
 def sizes(config):
-    """KEY_BYTES, PARSE_ROWS and PARSE_STEPS of ohm.toml, or of `config`."""
+    """KEY_BYTES, PARSE_ROWS and PARSE_STEPS of ohm.toml, or of `config`; and
+    its EXACT_BYTES."""
     chip = tomllib.loads((Path(__file__).resolve().parent.parent / "ohm.toml").read_text())["chip"]
     if config and config not in chip["config"]:
         raise Error(f"ohm.toml has no configuration {config}")
     params = chip["params"] | (chip["config"][config]["params"] if config else {})
-    return params["KEY_BYTES"], params["PARSE_ROWS"], params["PARSE_STEPS"]
+    return [params["KEY_BYTES"], params["PARSE_ROWS"], params["PARSE_STEPS"]], params["EXACT_BYTES"]
 
 
 def frontend(path):
@@ -539,20 +559,31 @@ def frontend(path):
     return json.loads(done.stdout)
 
 
+def files(program, tables, out):
+    """What is written of a program: the .p4b `out`, and those beside it."""
+    return {
+        out: image(program, tables, out.stem),
+        out.with_suffix(".key"): "".join(" ".join(map(str, f)) + "\n" for f in program.layout).encode(),
+        out.with_suffix(".json"): (json.dumps(tables.info, indent=1) + "\n").encode(),
+    }
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     args.add_argument("program", type=Path)
-    args.add_argument("-o", type=Path, help="the .p4b to write, a .key beside it")
+    args.add_argument("-o", type=Path, help="the .p4b to write, the others beside it")
     args.add_argument("--config", help="the configuration of ohm.toml it is for")
     args = args.parse_args()
     out = args.o or args.program.with_suffix(".p4b")
     try:
-        program = Compiler(frontend(args.program), *sizes(args.config)).compile()
+        bmv2 = frontend(args.program)
+        parser, exact = sizes(args.config)
+        program = Compiler(bmv2, *parser).compile()
+        tables = Tables(bmv2, program.layout, exact)
     except (Error, OSError) as e:
         sys.exit(f"dpu0-p4c: {args.program}: {e}")
-    out.write_bytes(image(program, args.program.stem))
-    lines = [" ".join(map(str, f)) + "\n" for f in program.layout]
-    out.with_suffix(".key").write_text("".join(lines))
+    for path, data in files(program, tables, out).items():
+        path.write_bytes(data)
     print(f"{out}: {len(program.rows)} rows, {program.steps} steps, a key of {program.key_bytes} bytes")
 
 
