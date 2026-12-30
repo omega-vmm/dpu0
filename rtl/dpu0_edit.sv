@@ -30,6 +30,8 @@ module dpu0_edit
     input  logic [EDIT_W-1:0]     go_edit,
     input  logic [SLOT_W-1:0]     go_slot,
     input  layers_t               go_layers,
+    // The first beat of the frame in go_slot, the cycle after.
+    output logic [511:0]          went_head,
 
     output logic                  wr,
     output logic [SLOT_W-1:0]     wr_slot,
@@ -91,6 +93,8 @@ module dpu0_edit
     head4_q <= head3_q;
     head5_q <= head4_q;
   end
+
+  assign went_head = head1;
 
   // Each op's bytes, from first to before upto, and what is to be added to
   // the number of each to have that of what it takes, of the data or, a

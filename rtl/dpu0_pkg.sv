@@ -15,6 +15,7 @@ package dpu0_pkg;
   localparam int PARSE_ROWS  = dpu0_params_pkg::PARSE_ROWS;
   localparam int PARSE_STEPS = dpu0_params_pkg::PARSE_STEPS;
   localparam int EDITS       = dpu0_params_pkg::EDITS;
+  localparam int PARK        = dpu0_params_pkg::PARK;
 
   localparam logic [63:0] FEATURES = virtio_pkg::F_PLATFORM;
 
@@ -71,8 +72,8 @@ package dpu0_pkg;
   localparam int LEN_W      = $clog2(BEAT * SLOT_BEATS) + 1;
 
   // Each vport's queue and the CPU port's hold QDEPTH frames, beyond which a
-  // frame for it is dropped. The queues, the ingresses, the egresses and the
-  // classifier's stages take fewer than SLOTS: a frame always has a slot.
+  // frame for it is dropped. The queues, the ingresses, the egresses, the
+  // classifier's stages and the frames parked take fewer than SLOTS: a frame always has a slot.
 
   // The cycles each of the parser's steps takes (dpu0_parser).
   localparam int PARSE_CYCLES = 5;
@@ -155,6 +156,74 @@ package dpu0_pkg;
     logic [EDIT_W-1:0] edit;
   } result_t;
 
+  // The exact table in memory (dpu0_flows), if it is there: up to
+  // 1 << FLOW_SET_W sets of FLOW_WAYS entries of FLOW_LEN bytes, and where an
+  // entry is in it; the PARK frames that may wait for theirs; and the GUARDS
+  // parts of the matches, by whose they keep their order.
+  localparam int FLOW_SET_W = 22;
+  localparam int FLOW_WAYS  = 4;
+  localparam int FLOW_WAY_W = $clog2(FLOW_WAYS);
+  localparam int FLOW_LEN   = 64;
+  localparam int PARK_W     = $clog2(PARK);
+  localparam int GUARDS     = 64;
+  localparam int GUARD_W    = $clog2(GUARDS);
+
+  typedef struct packed {
+    logic [FLOW_SET_W-1:0] set;
+    logic [FLOW_WAY_W-1:0] way;
+  } home_t;
+
+  // What a frame parked waited for: its entry, with its counts, or that there
+  // is none, unless it could not be read or is of another match by now.
+  typedef struct packed {
+    logic        found;
+    logic        unsure;
+    result_t     result;
+    home_t       home;
+    logic [63:0] packets;
+    logic [63:0] bytes;
+  } answer_t;
+
+  // What the classifier tells dpu0_flows, and is told, as its ports have it.
+  typedef struct packed {
+    logic               set;
+    logic [63:0]        base;
+    logic [4:0]         log2;
+    logic               keep;
+    logic [SLOT_W-1:0]  keep_slot;
+    exact_t             keep_match;
+    logic [PARK_W-1:0]  ask_park;
+    logic [GUARD_W-1:0] guard;
+    logic               park;
+    logic               park_need;
+    desc_t              park_desc;
+    logic [GUARD_W-1:0] park_guard;
+    logic [511:0]       park_head;
+    logic               done;
+    logic [PARK_W-1:0]  done_park;
+    logic               gone;
+    logic [PARK_W-1:0]  gone_park;
+    logic               evict;
+    home_t              evict_home;
+    logic [GUARD_W-1:0] evict_guard;
+    logic               counts_valid;
+    logic [63:0]        packets;
+    logic [63:0]        bytes;
+    logic               wait_;
+    logic               wait_all;
+    logic               hold;
+    logic               settle;
+  } flows_in_t;
+
+  typedef struct packed {
+    logic    on;
+    logic    guarded;
+    logic    full;
+    answer_t answer;
+    logic    waited;
+    logic    written;
+  } flows_out_t;
+
   // A keyset (dpu0_keysets): for each byte of a value, the key's that it is,
   // and the bits of that it has, the rest zero. There are KEYSETS, of which KEYSET_CT is a connection's.
   localparam int KEYSETS  = 4;
@@ -232,11 +301,14 @@ package dpu0_pkg;
   // A command of the eSwitch manager's controlq (dpu0_ctrl), held until its
   // result, to entry `entry` of the flow table or, with exact, the exact
   // table or, with parser, of the parser's program or, with keyset too, of its
-  // keysets, or with edit too, of the edits. OP_SET puts a rule, key, mask and action, in its entry, or a
-  // match and its result where it has a place, and clears its counters;
+  // keysets, or with edit too, of the edits. OP_SET puts a rule, key, mask and
+  // action, in its entry, or a match and its result where it has a place, and
+  // clears its counters;
   // OP_DEL takes the entry's out; and OP_READ reads its counters. The
   // program's OP_SET and OP_DEL are of that not in use, and OP_COMMIT, with
-  // its first header's sel, puts that in use.
+  // its first header's sel, puts that in use. With flows, and exact, OP_SET
+  // has the exact table be a cache of that in memory, at `base`; OP_DEL has
+  // it let go of a match's entry; and OP_READ reads the counters of that.
   typedef enum logic [1:0] {OP_SET, OP_DEL, OP_READ, OP_COMMIT} op_t;
 
   typedef struct packed {
@@ -245,6 +317,7 @@ package dpu0_pkg;
     logic             parser;
     logic             keyset;
     logic             edit;
+    logic             flows;
     op_t              op;
     logic [15:0]      entry;
     logic [KEY_W-1:0] key;
@@ -256,11 +329,13 @@ package dpu0_pkg;
     edit_t            edits;
     row_t             row;
     sel_t             sel;
+    logic [63:0]      base;
+    logic [4:0]       log2;
   } cmd_t;
 
   // Its result, for a cycle, done: whether it was carried out, as it is but
   // for a match with no place; the entry of a match set; and the
-  // entry's counters.
+  // entry's counters, all ones for a match that is not cached.
   typedef struct packed {
     logic        done;
     logic        ok;

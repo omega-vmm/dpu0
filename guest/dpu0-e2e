@@ -70,6 +70,8 @@ MIN_TRACKED = MESSAGES
 # MAC address.
 ROUTED_PINGS = 20
 ROUTER = "02:00:00:00:00:fe"
+# And the neighbours it has besides, more than the smallest chip's exact table.
+NEIGHBOURS = 1500
 
 # The chip's P4 programs, and where the kernel looks for what devlink flashes.
 P4 = Path("/opt/ohm/chip/p4")
@@ -358,6 +360,11 @@ def route_ecpf():
     # What is to run out of TTL, or is none of IPv4's, takes the slow path.
     program.set("filter", {"ipv4.isValid()": 1, "ipv4.ttl": ("0", "0xfe")}, "to_slow_path", priority=1)
     match = [{"ipv4.isValid()": 1, "ipv4.dst": address} for address in ADDRESSES]
+    # More neighbours than the chip has places for, so that they are in memory.
+    for i in range(NEIGHBOURS):
+        address = f"10.9.{i >> 8}.{i & 255}"
+        program.set("neighbour", {"ipv4.isValid()": 1, "ipv4.dst": address}, "next_hop", [0, ROUTER, ROUTER])
+    say(f"ok {NEIGHBOURS} neighbours beside those in use")
 
     def install(learned):
         for mac, port in learned.items():
@@ -375,7 +382,7 @@ def route_ecpf():
         program.set("route", {"ipv4.isValid()": 1, "ipv4.dst": (f"10.{port}.0.0", "16")},
                     "next_hop", [port, ROUTER, mac])
         program.delete("neighbour", match[port])
-    expect("entries", len(program.counts()), 1 + len(learned))
+    expect("entries", len(program.counts()), 1 + NEIGHBOURS + len(learned))
     # More edits than the chip has, of which each entry gone gives its up.
     for i in range(1, 1 << 11):
         program.set("neighbour", match[0], "next_hop", [0, ROUTER, f"02:00:00:01:{i >> 8:02x}:{i & 255:02x}"])

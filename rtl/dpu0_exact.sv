@@ -2,7 +2,7 @@
 // entries, each a match (exact_t), a table's number and a value of
 // EXACT_BYTES, and its result (result_t). The connections that conntrack has
 // established are a table of it for each zone. It is a hash table in RAM,
-// EXAEXACT_WAYS entries to a set, so that a match has a place only while its set
+// EXACT_WAYS entries to a set, so that a match has a place only while its set
 // has one.
 //
 // A match is looked up each cycle, and four cycles after, whether it is
@@ -10,6 +10,10 @@
 // there is room. An entry is its set, then its way. set puts a match in
 // entry `entry` and del takes that entry's out; one looked up in the two
 // cycles before may miss either.
+//
+// As a cache (dpu0_flows), an entry has a home, its place in memory, and a
+// match for which there is no room has that of another, way `victim` of its
+// set: home is the home of the entry at `place`.
 //
 // rst empties it, a set a cycle once it is over: until ready, none is there.
 module dpu0_exact
@@ -24,12 +28,15 @@ module dpu0_exact
     output result_t           hit_result,
     output logic              room,
     output logic [CONN_W-1:0] place,
+    output home_t             home,
+    input  logic [$clog2(EXACT_WAYS)-1:0] victim,
 
     input  logic              set,
     input  logic              del,
     input  logic [CONN_W-1:0] entry,
     input  exact_t            set_match,
-    input  result_t           set_result
+    input  result_t           set_result,
+    input  home_t             set_home
 );
 
   localparam int WAY_W = $clog2(EXACT_WAYS);
@@ -38,6 +45,7 @@ module dpu0_exact
   typedef struct packed {
     logic    valid;
     result_t result;
+    home_t   home;
     exact_t  match;
   } entry_t;
 
@@ -82,6 +90,7 @@ module dpu0_exact
   exact_t                match1_q, match2_q;
   logic [EXACT_WAYS-1:0] here_q, free_q;
   result_t               result_q[EXACT_WAYS];
+  home_t                 homes_q[EXACT_WAYS];
   entry_t             ways[EXACT_WAYS];
 
   // The set to empty.
@@ -95,7 +104,7 @@ module dpu0_exact
 
     always_comb begin
       wdata = '0;
-      if (ready && set) wdata = '{valid: 1'b1, result: set_result, match: set_match};
+      if (ready && set) wdata = '{valid: 1'b1, result: set_result, home: set_home, match: set_match};
     end
 
     sdpram #(
@@ -112,7 +121,7 @@ module dpu0_exact
     );
   end
 
-  // The way it is in, or else the first free.
+  // The way it is in, or else the first free, or else the victim.
   logic [EXACT_WAYS-1:0] from;
   logic [WAY_W-1:0]   way;
 
@@ -129,7 +138,7 @@ module dpu0_exact
   end
 
   always_comb begin
-    way = '0;
+    way = from != '0 ? '0 : victim;
     for (int w = EXACT_WAYS - 1; w >= 0; w--) if (from[w]) way = WAY_W'(w);
   end
 
@@ -142,12 +151,14 @@ module dpu0_exact
     for (int w = 0; w < EXACT_WAYS; w++) begin
       here_q[w]   <= ready && ways[w].valid && ways[w].match == match2_q;
       result_q[w] <= ways[w].result;
+      homes_q[w]  <= ways[w].home;
       free_q[w]  <= ready && !ways[w].valid;
     end
     hit        <= here_q != '0;
     hit_result <= found;
     room      <= from != '0;
     place     <= {set3_q, way};
+    home      <= homes_q[way];
 
     if (rst) begin
       ready   <= 1'b0;

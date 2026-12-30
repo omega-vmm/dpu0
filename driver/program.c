@@ -19,10 +19,7 @@ static bool dpu_offloads(struct dpu *dpu)
 	for (i = 0; i < dpu->entries; i++)
 		if (dpu->rules[i].used)
 			return true;
-	for (i = 0; i < dpu->nconns; i++)
-		if (dpu->conns[i].used)
-			return true;
-	return false;
+	return !xa_empty(&dpu->cookies);
 }
 
 /* Takes every entry of the P4 program loaded out: its frames then take the
@@ -30,7 +27,7 @@ static bool dpu_offloads(struct dpu *dpu)
  */
 static int dpu_program_empty(struct dpu *dpu)
 {
-	u16 i;
+	u32 i;
 	int err;
 
 	for (i = 0; i < dpu->entries; i++) {
@@ -44,10 +41,9 @@ static int dpu_program_empty(struct dpu *dpu)
 	for (i = 0; i < dpu->nconns; i++) {
 		if (!dpu->conns[i].used)
 			continue;
-		err = dpu_clear(dpu, DPU_CLASS_EXACT, i);
+		err = dpu_conn_del(dpu, i);
 		if (err)
 			return err;
-		dpu->conns[i].used = false;
 	}
 	for (i = 0; i < dpu->nedits; i++)
 		dpu->edits[i].refs = 0;
@@ -88,7 +84,7 @@ static int dpu_edit_get(struct dpu *dpu, const u8 *data)
 	return spare;
 }
 
-static void dpu_edit_put(struct dpu *dpu, u16 edit)
+void dpu_edit_put(struct dpu *dpu, u16 edit)
 {
 	if (edit)
 		dpu->edits[edit].refs--;
@@ -301,61 +297,35 @@ static int dpu_p4_rule_set(struct dpu *dpu, const struct dpu_p4_write *w)
 
 static int dpu_p4_exact_set(struct dpu *dpu, const struct dpu_p4_write *w)
 {
-	unsigned long cookie = le64_to_cpu(w->cookie);
-	struct dpu_cmd *c;
-	u16 index, old;
-	int err, edit;
+	int index, edit, err;
 
 	if (!dpu_edit_ok(w->head, w->edit, true))
 		return -EINVAL;
 	edit = dpu_edit_get(dpu, w->edit);
 	if (edit < 0)
 		return edit;
-	c = dpu_cmd(dpu, DPU_CLASS_EXACT, DPU_SET, edit);
-	memcpy((u8 *)c + DPU_CMD_HEAD, w->head, sizeof(w->head));
-	memcpy(c->match, w->key, dpu->exact_len);
-	err = dpu_ctrl(dpu, DPU_CMD_MATCH + dpu->exact_len,
-		       sizeof(dpu->ctrl_buf->entry));
-	/* Refused: its set of the table is full, if the entry is one at all. */
-	if (err) {
-		dpu_edit_put(dpu, edit);
-		return err == -EIO && !dpu->ctrl_broken ? -ENOSPC : err;
-	}
-	index = le16_to_cpu(dpu->ctrl_buf->entry);
-	if (index >= dpu->nconns)
-		return -EIO;
-	/* A cookie of another value's before has that no more. */
-	if (dpu_conn_find(dpu, cookie, &old) && old != index) {
-		dpu_clear(dpu, DPU_CLASS_EXACT, old);
-		dpu_edit_put(dpu, dpu->conns[old].edit);
-		dpu->conns[old].used = false;
-	}
-	if (dpu->conns[index].used)
-		dpu_edit_put(dpu, dpu->conns[index].edit);
-	dpu->conns[index] = (struct dpu_conn){
-		.used = true,
-		.cookie = cookie,
+	index = dpu_exact_set(dpu, w->head, edit, w->key);
+	err = index < 0 ? index :
+	      dpu_conn_put(dpu, index, (struct dpu_conn){
+		.cookie = le64_to_cpu(w->cookie),
 		.edit = edit,
-	};
-	return 0;
+	});
+	if (err)
+		dpu_edit_put(dpu, edit);
+	return err;
 }
 
 static int dpu_p4_del(struct dpu *dpu, const struct dpu_p4_write *w)
 {
 	unsigned long cookie = le64_to_cpu(w->cookie);
-	struct dpu_conn *c;
 	struct dpu_rule *r;
 	int err = -ENOENT;
 	u16 index;
+	u32 at;
 
 	if (w->exact) {
-		c = dpu_conn_find(dpu, cookie, &index);
-		if (c)
-			err = dpu_clear(dpu, DPU_CLASS_EXACT, index);
-		if (!err) {
-			c->used = false;
-			dpu_edit_put(dpu, c->edit);
-		}
+		if (dpu_conn_find(dpu, cookie, &at))
+			err = dpu_conn_del(dpu, at);
 	} else {
 		r = dpu_rule_find(dpu, cookie, &index);
 		if (r)
@@ -427,8 +397,8 @@ static ssize_t p4_entries_read(struct file *file, struct kobject *kobj,
 		/* None's, or the program's own rule. */
 		if (!cookie)
 			continue;
-		err = dpu_counts(dpu, exact ? DPU_CLASS_EXACT : DPU_CLASS_TABLE,
-				 exact ? at - dpu->entries : at, &packets, &bytes);
+		err = exact ? dpu_exact_counts(dpu, at - dpu->entries, &packets, &bytes) :
+			      dpu_counts(dpu, DPU_CLASS_TABLE, at, &packets, &bytes);
 		out[i] = (struct dpu_p4_read){
 			.cookie = cpu_to_le64(cookie),
 			.packets = cpu_to_le64(packets + more),

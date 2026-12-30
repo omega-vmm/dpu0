@@ -76,6 +76,7 @@ module dpu0_table
 
   logic unused;
   assign unused = ^{cmd.valid, cmd.exact, cmd.op, cmd.entry[15:IDX_W], cmd.match, cmd.result,
-                    cmd.parser, cmd.keyset, cmd.edit, cmd.edits, cmd.picks, cmd.row, cmd.sel};
+                    cmd.parser, cmd.keyset, cmd.edit, cmd.edits, cmd.picks, cmd.row, cmd.sel, cmd.flows,
+                    cmd.base, cmd.log2};
 
 endmodule

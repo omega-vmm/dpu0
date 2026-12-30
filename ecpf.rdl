@@ -36,4 +36,17 @@ addrmap dpu0_ecpf_regs {
         desc = "The edits of a frame's headers, of which 0 is none.";
         field { sw = r; hw = w; } EDITS[15:0];
     } EDITS @ 0x60;
+    reg {
+        desc = "The exact table in memory: a set's entries, and the log2 of the most sets.";
+        field { sw = r; hw = w; } WAYS[7:0];
+        field { sw = r; hw = w; } LOG2[15:8];
+        field {
+            desc = "It may use its memory: from its command until a reset, and what was under way then.";
+            sw = r; hw = w;
+        } ACTIVE[16:16];
+    } FLOWS @ 0x64;
+    reg {
+        desc = "The frames dropped as too many waited for their entries of it.";
+        field { sw = r; hw = w; } FRAMES[31:0];
+    } LOST @ 0x68;
 };

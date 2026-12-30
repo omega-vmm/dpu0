@@ -67,6 +67,25 @@ module dpu0_esw
     input  cmd_t                   cmd,
     output cmd_result_t            cmd_result,
 
+    // The exact table in the memory of the DPU's OS (dpu0_flows).
+    output logic                   flows_on,
+    output logic                   flows_active,
+    output logic [31:0]            flows_lost,
+    output logic                   flows_arvalid,
+    input  logic                   flows_arready,
+    output logic [63:0]            flows_araddr,
+    output logic [7:0]             flows_arlen,
+    input  logic                   flows_rvalid,
+    input  logic [511:0]           flows_rdata,
+    input  logic                   flows_rerr,
+    input  logic                   flows_rlast,
+    output logic                   flows_wvalid,
+    input  logic                   flows_wready,
+    output logic [63:0]            flows_waddr,
+    output logic [511:0]           flows_wdata,
+    output logic [63:0]            flows_wstrb,
+    input  logic                   flows_bvalid,
+
     output logic                   busy
 );
 
@@ -287,23 +306,35 @@ module dpu0_esw
     assign rd_data[e] = bank_rdata[rd_bank_q[e]];
   end
 
-  // The classifier, a frame from each ingress in turn.
+  // The classifier, a frame from each ingress in turn, or one that was parked,
+  // before those.
   logic         take, class_busy;
   desc_t        cd, d;
   logic [511:0] ch;
+  flows_in_t    flows_in;
+  flows_out_t   flows_out;
+  logic         back_valid, back, flows_busy;
+  desc_t        back_desc;
+  logic [511:0] back_head;
+  logic [PARK_W-1:0]             back_park;
+  logic [PARK-1:0]               park_holds;
+  logic [PARK-1:0][SLOT_W-1:0]   park_slots;
+
+  assign back     = back_valid && take;
+  assign flows_on = flows_out.on;
 
   rr_arb #(
       .N(N)
   ) u_class (
       .clk,
       .rst_n(ecpf_rst_n),
-      .req  (frame & {N{take}}),
+      .req  (frame & {N{take && !back_valid}}),
       .grant(classified)
   );
 
   always_comb begin
-    cd = '0;
-    ch = '0;
+    cd = {$bits(desc_t) {back}} & back_desc;
+    ch = {512{back}} & back_head;
     for (int s = 0; s < N; s++) begin
       cd |= {$bits(desc_t) {classified[s]}} & frame_desc[s];
       ch |= {512{classified[s]}} & head[s];
@@ -324,11 +355,15 @@ module dpu0_esw
       .clk,
       .rst_n     (ecpf_rst_n),
       .take,
-      .valid     (classified != '0),
+      .valid     (classified != '0 || back),
       .desc      (cd),
       .head      (ch),
       .packet_out(classified[CPU]),
       .drop      ((classified & frame_drop) != '0),
+      .back,
+      .back_park,
+      .flows_in,
+      .flows_out,
       .edit_wr,
       .edit_slot,
       .edit_data,
@@ -341,6 +376,38 @@ module dpu0_esw
       .holds     (class_holds),
       .slots     (class_slots),
       .busy      (class_busy)
+  );
+
+  dpu0_flows u_flows (
+      .clk,
+      .rst_n     (ecpf_rst_n),
+      .table_rst,
+      .in        (flows_in),
+      .out       (flows_out),
+      .back_valid,
+      .back_taken(back),
+      .back_desc,
+      .back_head,
+      .back_park,
+      .ar_valid  (flows_arvalid),
+      .ar_ready  (flows_arready),
+      .ar_addr   (flows_araddr),
+      .ar_len    (flows_arlen),
+      .r_valid   (flows_rvalid),
+      .r_data    (flows_rdata),
+      .r_err     (flows_rerr),
+      .r_last    (flows_rlast),
+      .w_valid   (flows_wvalid),
+      .w_ready   (flows_wready),
+      .w_addr    (flows_waddr),
+      .w_data    (flows_wdata),
+      .w_strb    (flows_wstrb),
+      .b_valid   (flows_bvalid),
+      .holds     (park_holds),
+      .slots     (park_slots),
+      .lost      (flows_lost),
+      .active    (flows_active),
+      .busy      (flows_busy)
   );
 
   for (genvar q = 0; q < NQUEUES; q++) begin : g_enq
@@ -488,14 +555,14 @@ module dpu0_esw
     if (routing) refs_q[d.slot] <= $bits(refs_q[0])'($countones(enq));
   end
 
-  assign busy = in_busy != '0 || class_busy || e_busy != '0;
+  assign busy = in_busy != '0 || class_busy || flows_busy || e_busy != '0;
 
   if (1 << SLOT_W != SLOTS || 1 << QP_W != QDEPTH || 1 << IDX_W != ENTRIES ||
       BANKS > SLOT_BEATS || SLOT_BEATS % BANKS != 0) begin : g_check_sizes
     $error("SLOTS, QDEPTH, ENTRIES and BANKS are powers of two, BANKS up to %0d", SLOT_BEATS);
   end
   // An egress may have the slot it let go last, and its next frame's.
-  if (NQUEUES * QDEPTH + N * INGRESS_SLOTS + CLASS_STAGES + 2 * N > SLOTS) begin : g_check
+  if (NQUEUES * QDEPTH + N * INGRESS_SLOTS + CLASS_STAGES + PARK + 2 * N > SLOTS) begin : g_check
     $error("frames may have no slot: SLOTS is %0d", SLOTS);
   end
 
@@ -549,6 +616,8 @@ module dpu0_esw
       .in_slots,
       .class_holds,
       .class_slots,
+      .park_holds,
+      .park_slots,
       .queued,
       .count,
       .reads     (rd),
@@ -559,7 +628,7 @@ module dpu0_esw
   );
 `else
   logic unused_holds;
-  assign unused_holds = ^{in_holds, in_slots, free_slots, class_holds, class_slots};
+  assign unused_holds = ^{in_holds, in_slots, free_slots, class_holds, class_slots, park_holds, park_slots};
 `endif
 
   logic unused;
