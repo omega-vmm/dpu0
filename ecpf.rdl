@@ -15,7 +15,7 @@ addrmap dpu0_ecpf_regs {
         field { sw = r; hw = w; } ENTRIES[15:0];
     } ENTRIES @ 0x4c;
     reg {
-        desc = "The connection table's connections.";
+        desc = "The exact table's entries, connections' among them.";
         field { sw = r; hw = w; } CONNS[15:0];
     } CONNS @ 0x50;
     reg {
@@ -27,4 +27,9 @@ addrmap dpu0_ecpf_regs {
         desc = "The bytes of a frame's key, and so of a rule's key and of its mask.";
         field { sw = r; hw = w; } BYTES[15:0];
     } KEY @ 0x58;
+    reg {
+        desc = "The bytes of a match's value in the exact table, and the keysets that pick them.";
+        field { sw = r; hw = w; } BYTES[15:0];
+        field { sw = r; hw = w; } KEYSETS[31:16];
+    } EXACT @ 0x5c;
 };

@@ -5,7 +5,7 @@
 // Each frame from the uplink, the host or the CPU port goes into the packet
 // buffer, a slot each, through the source's dpu0_ingress, and then to the
 // classifier (dpu0_classify), which has its destinations: those of the rule
-// it takes in the flow table, or its connection in the connection table,
+// it takes in the flow table, or its entry in the exact table,
 // both written by the eSwitch manager's commands (dpu0_ctrl). One without a
 // rule, as on a BlueField's slow path, goes to the CPU port as a packet-in
 // tagged with its vport. A packet-out from the CPU port goes to the vport

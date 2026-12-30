@@ -215,7 +215,7 @@ fn a_frame_longer_than_a_slot_is_dropped() {
 /// would lose them all.
 const LONG_RESET: u64 = 100;
 
-/// Longer than the connection table takes to empty, a set a cycle.
+/// Longer than the exact table takes to empty, a set a cycle.
 const TABLES_EMPTY: u64 = dpu0::params::CONNS / 4 + 100;
 
 impl Esw {

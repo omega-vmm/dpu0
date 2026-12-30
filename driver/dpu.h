@@ -26,7 +26,7 @@
  * Conntrack goes as a BlueField's: a rule in chain 0 whose action is ct
  * and a goto, and rules in that chain matching ct_state, go in the flow
  * table, and the ct rule binds the eSwitch to the zone's flowtable, whose
- * connections, once established, go in the connection table, each
+ * connections, once established, go in the exact table, each
  * direction an entry. A frame without its connection takes the slow path
  * whole, and tc runs it from chain 0 in software. A zone's flowtable is
  * bound and unbound under ct_lock, never under table_lock, which its
@@ -107,7 +107,7 @@
 
 /* A command on the controlq, and the result of one that has one (dpu0_ctrl). */
 #define DPU_CLASS_TABLE 0
-#define DPU_CLASS_CT 1
+#define DPU_CLASS_EXACT 1
 #define DPU_CLASS_PARSER 2
 #define DPU_SET 0
 #define DPU_DEL 1
@@ -116,19 +116,30 @@
 #define DPU_ACTION_FORWARD 0
 #define DPU_ACTION_DROP 1
 #define DPU_ACTION_CT 2
-#define DPU_CONN_REPLY BIT(0)
+#define DPU_ACTION_NEXT 4
 
 struct dpu_cmd {
 	u8 class;
 	u8 command;
 	__le16 entry;
-	/* A rule's action, or a connection's flags. */
 	u8 action;
+	/* ACTION_CT's chain, or a connection's KEY_CT, ACTION_NEXT's. */
 	u8 chain;
 	/* ACTION_FORWARD's vports, or ACTION_CT's or a connection's zone. */
 	__le16 vports;
-	/* The key, and then a rule's mask, each the eSwitch's key_len bytes. */
+	/* The key, and then a rule's mask, each the eSwitch's key_len bytes;
+	 * or a connection's struct dpu_tuple, and zeros to its exact_len.
+	 */
 	u8 match[2 * DPU_KEY_MAX];
+} __packed;
+
+/* A connection's direction, as the eSwitch's keyset for one picks it. */
+struct dpu_tuple {
+	u8 proto;
+	__be32 src;
+	__be32 dst;
+	__be16 sport;
+	__be16 dport;
 } __packed;
 
 #define DPU_CMD_HEAD offsetof(struct dpu_cmd, action)
@@ -263,7 +274,7 @@ struct dpu_ct_zone {
 	unsigned int rules;
 };
 
-/* A connection's direction in the connection table. */
+/* A connection's direction in the exact table. */
 struct dpu_conn {
 	bool used;
 	unsigned long cookie;
@@ -289,6 +300,7 @@ struct dpu {
 	/* The tables' entries and the controlq, under table_lock. */
 	struct mutex table_lock;
 	u16 key_len;
+	u16 exact_len;
 	u16 entries;
 	struct dpu_rule *rules;
 	u16 nconns;

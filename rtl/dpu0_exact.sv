@@ -1,48 +1,49 @@
-// The eSwitch's connection table, as a BlueField's conntrack offload:
-// CONNS connections that software has established, each a zone and one
-// direction's IPv4 TCP or UDP 5-tuple (conn_t), and whether that direction
-// is the reply's. It is a hash table in RAM, CT_WAYS connections to a set,
-// so that a connection has a place only while its set has one.
+// The eSwitch's exact table, a P4 table of exact matches, or many: CONNS
+// entries, each a match (exact_t), a table's number and a value of
+// EXACT_BYTES, and its result (result_t). The connections that conntrack has
+// established are a table of it for each zone. It is a hash table in RAM,
+// EXAEXACT_WAYS entries to a set, so that a match has a place only while its set
+// has one.
 //
-// A connection is looked up each cycle, and four cycles after, whether it is
-// there, where, and its reply; and place, where it is or could be put, if
-// there is room. An entry is its set, then its way. set puts a connection in
+// A match is looked up each cycle, and four cycles after, whether it is
+// there, where, and its result; and place, where it is or could be put, if
+// there is room. An entry is its set, then its way. set puts a match in
 // entry `entry` and del takes that entry's out; one looked up in the two
 // cycles before may miss either.
 //
 // rst empties it, a set a cycle once it is over: until ready, none is there.
-module dpu0_ct
+module dpu0_exact
   import dpu0_pkg::*;
 (
     input  logic              clk,
     input  logic              rst,
     output logic              ready,
 
-    input  conn_t             conn,
+    input  exact_t            match,
     output logic              hit,
-    output logic              hit_reply,
+    output result_t           hit_result,
     output logic              room,
     output logic [CONN_W-1:0] place,
 
     input  logic              set,
     input  logic              del,
     input  logic [CONN_W-1:0] entry,
-    input  conn_t             set_conn,
-    input  logic              set_reply
+    input  exact_t            set_match,
+    input  result_t           set_result
 );
 
-  localparam int WAY_W = $clog2(CT_WAYS);
+  localparam int WAY_W = $clog2(EXACT_WAYS);
   localparam int SET_W = CONN_W - WAY_W;
 
   typedef struct packed {
-    logic  valid;
-    logic  reply;
-    conn_t conn;
+    logic    valid;
+    result_t result;
+    exact_t  match;
   } entry_t;
 
-  // Bit b of a connection's set is the parity of its bits in HASH[b]: the
-  // remainder of the connection by a primitive polynomial of degree SET_W,
-  // POLY and x^SET_W, so that connections that differ in SET_W bits in a row
+  // Bit b of a match's set is the parity of its bits in HASH[b]: the
+  // remainder of the match by a primitive polynomial of degree SET_W,
+  // POLY and x^SET_W, so that matches that differ in SET_W bits in a row
   // or fewer are in sets of their own.
   function automatic int poly();
     case (SET_W)
@@ -58,12 +59,12 @@ module dpu0_ct
 
   localparam int POLY = poly();
 
-  typedef logic [SET_W-1:0][$bits(conn_t)-1:0] hash_t;
+  typedef logic [SET_W-1:0][$bits(exact_t)-1:0] hash_t;
 
   function automatic hash_t hash_masks();
     logic [SET_W-1:0] r;
     r = SET_W'(1);
-    for (int i = 0; i < $bits(conn_t); i++) begin
+    for (int i = 0; i < $bits(exact_t); i++) begin
       for (int b = 0; b < SET_W; b++) hash_masks[b][i] = r[b];
       r = {r[SET_W-2:0], 1'b0} ^ (r[SET_W-1] ? SET_W'(POLY) : '0);
     end
@@ -75,17 +76,18 @@ module dpu0_ct
     $error("CONNS is %0d, not a power of two from 1024 to 32768", CONNS);
   end
 
-  // The connection in each stage: its set known, its set read, and its
+  // The match in each stage: its set known, its set read, and its
   // set compared with it.
   logic [SET_W-1:0]   set1_q, set2_q, set3_q;
-  conn_t              conn1_q, conn2_q;
-  logic [CT_WAYS-1:0] match_q, reply_q, free_q;
-  entry_t             ways[CT_WAYS];
+  exact_t                match1_q, match2_q;
+  logic [EXACT_WAYS-1:0] here_q, free_q;
+  result_t               result_q[EXACT_WAYS];
+  entry_t             ways[EXACT_WAYS];
 
   // The set to empty.
   logic [SET_W-1:0] sweep_q;
 
-  for (genvar w = 0; w < CT_WAYS; w++) begin : g_way
+  for (genvar w = 0; w < EXACT_WAYS; w++) begin : g_way
     logic   here;
     entry_t wdata;
 
@@ -93,7 +95,7 @@ module dpu0_ct
 
     always_comb begin
       wdata = '0;
-      if (ready && set) wdata = '{valid: 1'b1, reply: set_reply, conn: set_conn};
+      if (ready && set) wdata = '{valid: 1'b1, result: set_result, match: set_match};
     end
 
     sdpram #(
@@ -111,29 +113,39 @@ module dpu0_ct
   end
 
   // The way it is in, or else the first free.
-  logic [CT_WAYS-1:0] from;
+  logic [EXACT_WAYS-1:0] from;
   logic [WAY_W-1:0]   way;
 
-  assign from = match_q != '0 ? match_q : free_q;
+  assign from = here_q != '0 ? here_q : free_q;
+
+  // The result of the way it is in, which is one at most.
+  result_t found;
+
+  always_comb begin
+    found = '0;
+    for (int w = 0; w < EXACT_WAYS; w++) begin
+      if (here_q[w]) found |= result_q[w];
+    end
+  end
 
   always_comb begin
     way = '0;
-    for (int w = CT_WAYS - 1; w >= 0; w--) if (from[w]) way = WAY_W'(w);
+    for (int w = EXACT_WAYS - 1; w >= 0; w--) if (from[w]) way = WAY_W'(w);
   end
 
   always_ff @(posedge clk) begin
-    for (int b = 0; b < SET_W; b++) set1_q[b] <= ^(conn & HASH[b]);
+    for (int b = 0; b < SET_W; b++) set1_q[b] <= ^(match & HASH[b]);
     set2_q  <= set1_q;
     set3_q  <= set2_q;
-    conn1_q <= conn;
-    conn2_q <= conn1_q;
-    for (int w = 0; w < CT_WAYS; w++) begin
-      match_q[w] <= ready && ways[w].valid && ways[w].conn == conn2_q;
-      reply_q[w] <= ways[w].reply;
+    match1_q <= match;
+    match2_q <= match1_q;
+    for (int w = 0; w < EXACT_WAYS; w++) begin
+      here_q[w]   <= ready && ways[w].valid && ways[w].match == match2_q;
+      result_q[w] <= ways[w].result;
       free_q[w]  <= ready && !ways[w].valid;
     end
-    hit       <= match_q != '0;
-    hit_reply <= (match_q & reply_q) != '0;
+    hit        <= here_q != '0;
+    hit_result <= found;
     room      <= from != '0;
     place     <= {set3_q, way};
 

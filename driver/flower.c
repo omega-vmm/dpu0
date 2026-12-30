@@ -421,12 +421,13 @@ static bool dpu_is_port(struct dpu *dpu, int ifindex)
 	return false;
 }
 
-/* The key of the direction of a connection `rule` matches, as the
+/* The tuple of the direction of a connection `rule` matches, as the
  * flowtable offloads one (nf_flow_rule_match): IPv4 TCP or UDP from a
  * representor, TCP's FIN, RST or SYN clear, which the eSwitch leaves to
  * software.
  */
-static int dpu_conn_key(struct dpu *dpu, struct flow_rule *rule, u8 *key)
+static int dpu_conn_key(struct dpu *dpu, struct flow_rule *rule,
+			struct dpu_tuple *t)
 {
 	const u64 known = BIT_ULL(FLOW_DISSECTOR_KEY_META) |
 			  BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
@@ -474,11 +475,13 @@ static int dpu_conn_key(struct dpu *dpu, struct flow_rule *rule, u8 *key)
 		if (m.mask->flags)
 			return -EOPNOTSUPP;
 	}
-	key[KEY_IP_PROTO] = basic.key->ip_proto;
-	memcpy(key + KEY_IP_SRC, &addrs.key->src, 4);
-	memcpy(key + KEY_IP_DST, &addrs.key->dst, 4);
-	memcpy(key + KEY_SRC_PORT, &ports.key->src, 2);
-	memcpy(key + KEY_DST_PORT, &ports.key->dst, 2);
+	*t = (struct dpu_tuple){
+		.proto = basic.key->ip_proto,
+		.src = addrs.key->src,
+		.dst = addrs.key->dst,
+		.sport = ports.key->src,
+		.dport = ports.key->dst,
+	};
 	return 0;
 }
 
@@ -513,22 +516,23 @@ static int dpu_conn_replace(struct dpu_ct_zone *z, struct flow_cls_offload *f)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct dpu *dpu = z->dpu;
-	u8 key[KEY_LEN] = {};
+	struct dpu_tuple tuple;
 	struct dpu_cmd *c;
 	u16 index, old;
 	bool reply;
 	int err;
 
-	err = dpu_conn_key(dpu, rule, key) ?: dpu_conn_reply(rule, &reply);
+	err = dpu_conn_key(dpu, rule, &tuple) ?: dpu_conn_reply(rule, &reply);
 	if (err)
 		return err;
 	mutex_lock(&dpu->table_lock);
 	/* The eSwitch chooses its entry: the one it has, if it is there. */
-	c = dpu_cmd(dpu, DPU_CLASS_CT, DPU_SET, 0);
-	c->action = reply ? DPU_CONN_REPLY : 0;
+	c = dpu_cmd(dpu, DPU_CLASS_EXACT, DPU_SET, 0);
+	c->action = DPU_ACTION_NEXT;
+	c->chain = KEY_CT_TRK | KEY_CT_EST | (reply ? KEY_CT_RPL : 0);
 	c->vports = cpu_to_le16(z->zone);
-	memcpy(c->match, key, KEY_LEN);
-	err = dpu_ctrl(dpu, DPU_CMD_MATCH + dpu->key_len,
+	memcpy(c->match, &tuple, sizeof(tuple));
+	err = dpu_ctrl(dpu, DPU_CMD_MATCH + dpu->exact_len,
 		       sizeof(dpu->ctrl_buf->entry));
 	if (err)
 		goto unlock;
@@ -539,7 +543,7 @@ static int dpu_conn_replace(struct dpu_ct_zone *z, struct flow_cls_offload *f)
 	}
 	/* One flow is one connection: an entry it had elsewhere is stale. */
 	if (dpu_conn_find(dpu, f->cookie, &old) && old != index) {
-		dpu_clear(dpu, DPU_CLASS_CT, old);
+		dpu_clear(dpu, DPU_CLASS_EXACT, old);
 		dpu->conns[old].used = false;
 	}
 	dpu->conns[index] = (struct dpu_conn){
@@ -562,7 +566,7 @@ static int dpu_conn_destroy(struct dpu *dpu, struct flow_cls_offload *f)
 	mutex_lock(&dpu->table_lock);
 	c = dpu_conn_find(dpu, f->cookie, &index);
 	if (c)
-		err = dpu_clear(dpu, DPU_CLASS_CT, index);
+		err = dpu_clear(dpu, DPU_CLASS_EXACT, index);
 	if (!err)
 		c->used = false;
 	mutex_unlock(&dpu->table_lock);
@@ -578,7 +582,7 @@ static int dpu_conn_stats(struct dpu *dpu, struct flow_cls_offload *f)
 
 	mutex_lock(&dpu->table_lock);
 	c = dpu_conn_find(dpu, f->cookie, &index);
-	err = c ? dpu_counts(dpu, DPU_CLASS_CT, index, &packets, &bytes) : -ENOENT;
+	err = c ? dpu_counts(dpu, DPU_CLASS_EXACT, index, &packets, &bytes) : -ENOENT;
 	if (!err) {
 		if (packets != c->reported_packets)
 			c->lastused = jiffies;
@@ -645,7 +649,7 @@ out:
 }
 
 /* Lets go of `z` for a ct rule: with the last, unbinds its flowtable and
- * takes its connections out of the connection table.
+ * takes its connections out of the exact table.
  */
 static void dpu_ct_zone_put(struct dpu *dpu, struct dpu_ct_zone *z)
 {
@@ -663,7 +667,7 @@ static void dpu_ct_zone_put(struct dpu *dpu, struct dpu_ct_zone *z)
 	mutex_lock(&dpu->table_lock);
 	for (i = 0; i < dpu->nconns; i++) {
 		if (dpu->conns[i].used && dpu->conns[i].zone == z) {
-			dpu_clear(dpu, DPU_CLASS_CT, i);
+			dpu_clear(dpu, DPU_CLASS_EXACT, i);
 			dpu->conns[i].used = false;
 		}
 	}

@@ -25,7 +25,7 @@ package dpu0_pkg;
   //   1      KEY_IPV4 | KEY_L4 | KEY_FRAG | KEY_FIRST_FRAG | KEY_ARP
   //   2-7    destination MAC        8-13   source MAC
   //   14-15  EtherType              16     IPv4 protocol
-  //   17     chain                  18     CT_TRK | CT_EST | CT_RPL
+  //   17     chain                  18     state
   //   19     more flags, a program's own
   //   20-23  IPv4 source            24-27  IPv4 destination
   //   28-29  TCP or UDP source port 30-31  TCP or UDP destination port
@@ -36,11 +36,11 @@ package dpu0_pkg;
   // first, as tc flower's ip_flags frag and firstfrag do. KEY_ARP marks
   // ARP for IPv4 over Ethernet, whose opcode's low byte and sender's and
   // target's IPv4 addresses are where IPv4's protocol and addresses are, as
-  // tc flower's arp_op, arp_sip and arp_tip are OVS's. The chain and
-  // connection state are those of the lookup (dpu0_esw): zero in the first,
-  // and in one after a connection's (dpu0_ct), its chain and CT_TRK, CT_EST,
-  // and CT_RPL if the frame is its reply's, as tc flower's ct_state has
-  // them.
+  // tc flower's arp_op, arp_sip and arp_tip are OVS's. The chain and state
+  // are those of the lookup (dpu0_classify): zero in the first, and in one
+  // after the exact table's (dpu0_exact), the rule's chain and the state that
+  // the entry gives, which for a connection the driver has as CT_TRK, CT_EST,
+  // and CT_RPL if the frame is its reply's, as tc flower's ct_state does.
   //
   // It is KEY_BYTES long: past byte 31, a program's own, and zero from reset.
   localparam int KEY_LEN = dpu0_params_pkg::KEY_BYTES;
@@ -57,7 +57,6 @@ package dpu0_pkg;
   localparam logic [7:0] KEY_FRAG = 8'h04;
   localparam logic [7:0] KEY_FIRST_FRAG = 8'h08;
   localparam logic [7:0] KEY_ARP  = 8'h10;
-  localparam logic [7:0] CT_TRK = 8'h01, CT_EST = 8'h02, CT_RPL = 8'h04;
 
   // The packet buffer: SLOTS slots of SLOT_BEATS beats, a frame to a slot,
   // in BANKS banks, which each take a beat and give one a cycle. A slot's
@@ -80,7 +79,7 @@ package dpu0_pkg;
   // The most slots an ingress has at once (dpu0_ingress), and the
   // classifier's stages (dpu0_classify), a frame to each.
   localparam int INGRESS_SLOTS = 4;
-  localparam int CLASS_STAGES = 10 + PARSE_CYCLES * PARSE_STEPS;
+  localparam int CLASS_STAGES = 12 + PARSE_CYCLES * PARSE_STEPS;
 
   // A frame in the packet buffer: its slot and bytes, and the vport it came
   // in on or, a packet-out, is to go out of.
@@ -92,27 +91,51 @@ package dpu0_pkg;
 
   localparam int IDX_W   = $clog2(ENTRIES);
 
-  // A rule's action: with ct, to look the frame's connection up in zone
-  // `zone` and then the frame up again in chain `chain`; else to forward to
-  // vports, bit v vport v's, or none, to drop.
+  // The exact table (dpu0_exact): the entries it holds, EXACT_WAYS to a set,
+  // and what is looked up in it: the number of a table in it, a connection's
+  // the zone, and a value, bytes of a frame's key that a keyset picks.
+  localparam int EXACT_WAYS = 4;
+  localparam int EXACT_LEN  = dpu0_params_pkg::EXACT_BYTES;
+  localparam int CONN_W     = $clog2(CONNS);
+
   typedef struct packed {
-    logic        ct;
-    logic [7:0]  chain;
-    logic [15:0] zone;
-    logic [7:0]  vports;
+    logic [15:0]               number;
+    logic [EXACT_LEN-1:0][7:0] value;
+  } exact_t;
+
+  // An entry's result: to forward to vports `data`, or none, to drop; or, with
+  // on, to look the frame up again in its rule's chain with `data` its state.
+  typedef struct packed {
+    logic       on;
+    logic [7:0] data;
+  } result_t;
+
+  // A keyset (dpu0_keysets): for each byte of a value, the key's that it is,
+  // and the bits of that it has, the rest zero. There are KEYSETS, of which KEYSET_CT is a connection's.
+  localparam int KEYSETS  = 4;
+  localparam int KEYSET_W = $clog2(KEYSETS);
+  localparam logic [KEYSET_W-1:0] KEYSET_CT = '0;
+
+  typedef struct packed {
+    logic [7:0]        mask;
+    logic [KEY_AW-1:0] from;
+  } pick_t;
+
+  typedef pick_t [EXACT_LEN-1:0] keyset_t;
+
+  // A rule's action: with exact, to look the frame up in the exact table, in
+  // table `number` of it by keyset `keyset`, and by the result there, or
+  // without one with state zero, up again in chain `chain`. With ct too, it is
+  // for its connection, and goes to the CPU port without one. Else the action
+  // is to forward to vports, bit v vport v's, or none, to drop.
+  typedef struct packed {
+    logic                exact;
+    logic                ct;
+    logic [KEYSET_W-1:0] keyset;
+    logic [7:0]          chain;
+    logic [15:0]         number;
+    logic [7:0]          vports;
   } action_t;
-
-  // The connection table (dpu0_ct): the connections it holds, CT_WAYS to a
-  // set, and what is looked up in it, a zone and one direction's IPv4
-  // protocol, and addresses and ports as they are in a key.
-  localparam int CT_WAYS = 4;
-  localparam int CONN_W  = $clog2(CONNS);
-
-  typedef struct packed {
-    logic [15:0] zone;
-    logic [7:0]  proto;
-    logic [95:0] tuple;
-  } conn_t;
 
   // A row of the parser's program (dpu0_parser). It is taken in state
   // `state`, with `need` bytes of the frame left, by a header whose bytes
@@ -158,32 +181,34 @@ package dpu0_pkg;
   } row_t;
 
   // A command of the eSwitch manager's controlq (dpu0_ctrl), held until its
-  // result, to entry `entry` of the flow table or, with ct, the connection
-  // table or, with parser, of the parser's program. OP_SET puts a rule, key,
-  // mask and action, in its entry, or a
-  // connection, key, zone and reply, where it has a place, and clears its
-  // counters; OP_DEL takes the entry's out; and OP_READ reads its counters.
-  // The parser's OP_SET and OP_DEL are of the program not in use, and
-  // OP_COMMIT, with its first header's sel, puts that in use.
+  // result, to entry `entry` of the flow table or, with exact, the exact
+  // table or, with parser, of the parser's program or, with keyset too, of its
+  // keysets. OP_SET puts a rule, key, mask and action, in its entry, or a
+  // match and its result where it has a place, and clears its counters;
+  // OP_DEL takes the entry's out; and OP_READ reads its counters. The
+  // program's OP_SET and OP_DEL are of that not in use, and OP_COMMIT, with
+  // its first header's sel, puts that in use.
   typedef enum logic [1:0] {OP_SET, OP_DEL, OP_READ, OP_COMMIT} op_t;
 
   typedef struct packed {
     logic             valid;
-    logic             ct;
+    logic             exact;
     logic             parser;
+    logic             keyset;
     op_t              op;
     logic [15:0]      entry;
     logic [KEY_W-1:0] key;
     logic [KEY_W-1:0] mask;
     action_t          action;
-    logic [15:0]      zone;
-    logic             reply;
+    exact_t           match;
+    result_t          result;
+    keyset_t          picks;
     row_t             row;
     sel_t             sel;
   } cmd_t;
 
   // Its result, for a cycle, done: whether it was carried out, as it is but
-  // for a connection with no place; the entry of a connection set; and the
+  // for a match with no place; the entry of a match set; and the
   // entry's counters.
   typedef struct packed {
     logic        done;

@@ -244,6 +244,15 @@ static int dpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		err = -EINVAL;
 		goto err;
 	}
+	dpu->exact_len = FIELD_GET(DPU0_ECPF_REGS__EXACT__BYTES_bm,
+				   ioread32(dpu->regs + REG(EXACT)));
+	if (dpu->exact_len < sizeof(struct dpu_tuple) ||
+	    dpu->exact_len > dpu->key_len) {
+		dev_err(&pdev->dev, "an exact match of %u bytes, not %zu to %u\n",
+			dpu->exact_len, sizeof(struct dpu_tuple), dpu->key_len);
+		err = -EINVAL;
+		goto err;
+	}
 	dpu->entries = FIELD_GET(DPU0_ECPF_REGS__ENTRIES__ENTRIES_bm,
 				 ioread32(dpu->regs + REG(ENTRIES)));
 	dpu->rules = kcalloc(dpu->entries, sizeof(*dpu->rules), GFP_KERNEL);

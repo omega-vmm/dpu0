@@ -1,5 +1,5 @@
 //! The eSwitch's flow table, rules a frame's key is looked up in, and its
-//! connection table, written by commands on the eSwitch manager's controlq.
+//! exact table, connections' too, written by commands on the eSwitch manager's controlq.
 
 mod common;
 
@@ -17,8 +17,9 @@ const CTRLQ: u16 = 2;
 
 /// A command, as `dpu0_ctrl` lays it out.
 const CLASS_TABLE: u8 = 0;
-const CLASS_CT: u8 = 1;
+const CLASS_EXACT: u8 = 1;
 const CLASS_PARSER: u8 = 2;
+const CLASS_KEYSET: u8 = 3;
 const SET: u8 = 0;
 const DEL: u8 = 1;
 const READ: u8 = 2;
@@ -26,7 +27,10 @@ const COMMIT: u8 = 3;
 const ACTION_FORWARD: u8 = 0;
 const ACTION_DROP: u8 = 1;
 const ACTION_CT: u8 = 2;
-const CONN_REPLY: u8 = 1;
+/// Its keyset is its high half.
+const ACTION_EXACT: u8 = 3;
+/// Of an entry of the exact table.
+const ACTION_NEXT: u8 = 4;
 const ROW_DONE: u8 = 1 << 0;
 const ROW_IHL: u8 = 1 << 2;
 /// `READ`'s result: frames and bytes.
@@ -34,6 +38,10 @@ const COUNTERS_LEN: usize = 16;
 
 /// A frame's key, as `dpu0_pkg` lays it out.
 const KEY_LEN: usize = params::KEY_BYTES as usize;
+/// A value's bytes in the exact table, and the keysets that pick them from the
+/// key.
+const KEYSETS: u16 = 4;
+const EXACT_LEN: usize = params::EXACT_BYTES as usize;
 const KEY_VPORT: usize = 0;
 const KEY_FLAGS: usize = 1;
 const KEY_IPV4: u8 = 1 << 0;
@@ -165,6 +173,15 @@ impl Rule {
         self
     }
 
+    /// Its entry in table `number` of the exact table, by `keyset`, and then a
+    /// lookup in chain `chain` if that says so or there is none.
+    const fn exact(mut self, keyset: u8, number: u16, chain: u8) -> Self {
+        self.action = ACTION_EXACT | keyset << 4;
+        self.chain = chain;
+        self.vports = number;
+        self
+    }
+
     /// The `SET` command that puts it in entry `index`.
     fn set(&self, index: u16) -> Vec<u8> {
         let mut cmd = head(CLASS_TABLE, SET, index);
@@ -180,6 +197,17 @@ impl Rule {
 fn head(class: u8, command: u8, index: u16) -> Vec<u8> {
     let [lo, hi] = index.to_le_bytes();
     vec![class, command, lo, hi]
+}
+
+/// The `SET` command that puts `value` in table `number` of the exact table,
+/// with its action and what that is of.
+fn entry(number: u16, value: &[u8], action: u8, data: u8) -> Vec<u8> {
+    let mut cmd = head(CLASS_EXACT, SET, 0);
+    cmd.extend([action, data]);
+    cmd.extend(number.to_le_bytes());
+    cmd.extend(value);
+    cmd.resize(8 + EXACT_LEN, 0);
+    cmd
 }
 
 /// A connection's direction: zone, protocol, and source and destination
@@ -203,18 +231,13 @@ impl Conn {
     }
 
     /// The `SET` command that puts it in the table.
-    fn set(&self, flags: u8) -> Vec<u8> {
-        let mut key = [0; KEY_LEN];
-        key[KEY_IP_PROTO] = self.proto;
-        key[KEY_IP_SRC..KEY_IP_SRC + 4].copy_from_slice(&self.src.0);
-        key[KEY_IP_DST..KEY_IP_DST + 4].copy_from_slice(&self.dst.0);
-        key[KEY_SRC_PORT..KEY_SRC_PORT + 2].copy_from_slice(&self.src.1.to_be_bytes());
-        key[KEY_DST_PORT..KEY_DST_PORT + 2].copy_from_slice(&self.dst.1.to_be_bytes());
-        let mut cmd = head(CLASS_CT, SET, 0);
-        cmd.extend([flags, 0]);
-        cmd.extend(self.zone.to_le_bytes());
-        cmd.extend(key);
-        cmd
+    fn set(&self, reply: u8) -> Vec<u8> {
+        let mut value = vec![self.proto];
+        value.extend(self.src.0);
+        value.extend(self.dst.0);
+        value.extend(self.src.1.to_be_bytes());
+        value.extend(self.dst.1.to_be_bytes());
+        entry(self.zone, &value, ACTION_NEXT, CT_TRK | CT_EST | reply)
     }
 
     /// A frame of it, with TCP flags `flags`.
@@ -258,7 +281,7 @@ impl Esw {
         assert_eq!(self.command(&head(CLASS_TABLE, DEL, index), 1), [OK]);
     }
 
-    /// Puts `conn` in the connection table, and returns its entry.
+    /// Puts `conn` in the exact table, and returns its entry.
     fn connect(&mut self, conn: &Conn, flags: u8) -> u16 {
         self.try_connect(conn, flags).expect("a place for it")
     }
@@ -328,6 +351,10 @@ fn the_tables_have_their_sizes() {
         params::PARSE_ROWS | params::PARSE_STEPS << 16
     );
     assert_eq!(u64::from(esw.reg(KEY)), params::KEY_BYTES);
+    assert_eq!(
+        u64::from(esw.reg(EXACT)),
+        params::EXACT_BYTES | (KEYSETS as u64) << 16
+    );
 }
 
 #[test]
@@ -484,9 +511,9 @@ fn a_rule_deleted_misses() {
 fn commands_the_table_cannot_carry_out_are_refused() {
     let mut esw = Esw::new();
     let rule = Rule::default().ingress(1).drop();
-    let bad_class = head(3, DEL, 0);
+    let bad_class = head(CLASS_KEYSET + 1, DEL, 0);
     let mut bad_action = rule.set(0);
-    bad_action[4] = 3;
+    bad_action[4] = ACTION_NEXT;
     let set = rule.set(0);
     for (cmd, why) in [
         (rule.set(params::ENTRIES as u16), "an entry past the table"),
@@ -787,15 +814,15 @@ fn an_established_connection_is_forwarded_both_ways() {
     let mut esw = Esw::new();
     esw.conntrack();
     let there = esw.connect(&FLOW, 0);
-    let reply = esw.connect(&FLOW.reverse(), CONN_REPLY);
+    let reply = esw.connect(&FLOW.reverse(), CT_RPL);
     let out = FLOW.frame(0);
     assert_eq!(esw.host[0].send(&out), std::slice::from_ref(&out));
     let back = FLOW.reverse().frame(0);
     esw.ecpf.arrive(&back);
     assert_eq!(esw.host[0].recv(), Some(back.clone()));
     assert_eq!(esw.packet_in(), None);
-    assert_eq!(esw.counters_of(CLASS_CT, there), (1, out.len() as u64));
-    assert_eq!(esw.counters_of(CLASS_CT, reply), (1, back.len() as u64));
+    assert_eq!(esw.counters_of(CLASS_EXACT, there), (1, out.len() as u64));
+    assert_eq!(esw.counters_of(CLASS_EXACT, reply), (1, back.len() as u64));
     assert_eq!(esw.counters(0).0, 1, "the ct rule's");
     assert_eq!(esw.counters(2).0, 1, "chain 1's");
 }
@@ -809,7 +836,7 @@ fn a_frame_without_its_connection_takes_the_slow_path() {
     let mut deleted = FLOW;
     deleted.dst.1 = 54;
     let at = esw.connect(&deleted, 0);
-    assert_eq!(esw.command(&head(CLASS_CT, DEL, at), 1), [OK]);
+    assert_eq!(esw.command(&head(CLASS_EXACT, DEL, at), 1), [OK]);
     for (conn, why) in [(FLOW, "in another zone"), (deleted, "deleted")] {
         let f = conn.frame(0);
         assert!(esw.host[0].send(&f).is_empty());
@@ -849,15 +876,18 @@ fn a_ct_rule_after_a_connection_takes_the_slow_path() {
 }
 
 #[test]
-fn connection_commands_the_table_cannot_carry_out_are_refused() {
+fn exact_commands_the_table_cannot_carry_out_are_refused() {
     let mut esw = Esw::new();
     let set = FLOW.set(0);
     for (cmd, why) in [
         (
-            head(CLASS_CT, DEL, params::CONNS as u16),
+            head(CLASS_EXACT, DEL, params::CONNS as u16),
             "an entry past the table",
         ),
-        (FLOW.set(2), "a flag unknown"),
+        (entry(1, &[1], ACTION_CT, 1), "a result that is no entry's"),
+        (entry(1, &[1], ACTION_FORWARD, 0), "a forward to no vport"),
+        (entry(1, &[1], ACTION_FORWARD, 1 << VPORTS), "a vport past the last"),
+        (entry(1, &[1], 1 << 4 | ACTION_NEXT, 1), "a keyset of an entry's"),
         (set[..set.len() - 1].to_vec(), "a connection cut short"),
     ] {
         assert_eq!(esw.command(&cmd, 3), [ERR], "{why}");
@@ -881,7 +911,7 @@ fn a_table_half_full_of_connections_has_each_found_and_counted() {
     let mut placed = std::collections::HashMap::new();
     for i in 0..conns {
         // Every other one its reply's, which chain 1 has no rule for here.
-        if let Some(at) = esw.try_connect(&conn(i), (i % 2) as u8 * CONN_REPLY) {
+        if let Some(at) = esw.try_connect(&conn(i), (i % 2) as u8 * CT_RPL) {
             let had = placed.insert(at, i);
             assert_eq!(had, None, "entry {at}, given to {i} too");
         }
@@ -903,7 +933,7 @@ fn a_table_half_full_of_connections_has_each_found_and_counted() {
             assert_eq!(esw.packet_in().as_ref(), Some(&(1, f.clone())), "{i}");
             esw.ecpf.post(1);
         }
-        assert_eq!(esw.counters_of(CLASS_CT, at), (1, f.len() as u64), "{i}");
+        assert_eq!(esw.counters_of(CLASS_EXACT, at), (1, f.len() as u64), "{i}");
     }
 }
 
@@ -914,9 +944,9 @@ fn a_connection_set_again_keeps_its_entry() {
     let at = esw.connect(&FLOW, 0);
     let f = FLOW.frame(0);
     esw.host[0].send(&f);
-    assert_eq!(esw.counters_of(CLASS_CT, at).0, 1);
+    assert_eq!(esw.counters_of(CLASS_EXACT, at).0, 1);
     assert_eq!(esw.connect(&FLOW, 0), at);
-    assert_eq!(esw.counters_of(CLASS_CT, at), (0, 0), "cleared");
+    assert_eq!(esw.counters_of(CLASS_EXACT, at), (0, 0), "cleared");
 }
 
 #[test]
@@ -939,7 +969,7 @@ fn a_full_set_refuses_a_connection_until_one_of_its_goes() {
     // one of its goes.
     let full = sets.values().filter(|s| s.len() == WAYS);
     let place = full.into_iter().find_map(|set| {
-        assert_eq!(esw.command(&head(CLASS_CT, DEL, set[2]), 1), [OK]);
+        assert_eq!(esw.command(&head(CLASS_EXACT, DEL, set[2]), 1), [OK]);
         esw.try_connect(&refused, 0).map(|at| (at, set[2]))
     });
     let (at, went) = place.expect("a place once its set has room");
@@ -1452,4 +1482,133 @@ fn a_p4_program_parses_ipv6_addresses() {
         assert!(esw.host[0].send(&f).is_empty());
         assert_eq!(esw.packet_in(), Some((1, f)));
     }
+}
+
+/// The command that has keyset `index` pick these bytes of the key, and these
+/// bits of each.
+fn keyset(index: u16, picks: &[(u8, u8)]) -> Vec<u8> {
+    let mut cmd = head(CLASS_KEYSET, SET, index);
+    cmd.resize(4 + 2 * EXACT_LEN, 0);
+    for (i, &(from, mask)) in picks.iter().enumerate() {
+        (cmd[4 + i], cmd[4 + EXACT_LEN + i]) = (from, mask);
+    }
+    cmd
+}
+
+/// Table 7 of the exact table is of destination MAC addresses and VLANs.
+#[test]
+fn an_exact_entry_forwards_drops_or_goes_on() {
+    let mut esw = Esw::new();
+    let (dst, tci) = (KEY_DST_MAC as u8, KEY_TCI as u8);
+    esw.write_program(&VLAN_PROGRAM);
+    // Its bytes in an order of their own, and a VLAN without its priority.
+    let mut by = vec![(tci + 1, 0xff), (tci, 0x0f)];
+    by.extend((dst..dst + 6).map(|b| (b, 0xff)));
+    assert_eq!(esw.command(&keyset(1, &by), 1), [OK]);
+    esw.commit(VLAN_SEL);
+
+    esw.install(0, &Rule::default().in_chain(0).ingress(1).exact(1, 7, 3));
+    let after = |state| Rule::default().in_chain(3).ct_state(state, 0xff);
+    esw.install(1, &after(0x5a).forward(2));
+    esw.install(2, &after(0).forward(3));
+    let mac = |i: u8| [2, 0, 0, 0, 0, i];
+    let mut set = |table, i, vid, action, data| {
+        let value = [&[vid, 0], &mac(i)[..]].concat();
+        let out = esw.command(&entry(table, &value, action, data), 3);
+        assert_eq!(out[2..], [OK]);
+        u16::from_le_bytes([out[0], out[1]])
+    };
+    let forwards = set(7, 1, 7, ACTION_FORWARD, 1 << 0 | 1 << 2);
+    let drops = set(7, 2, 7, ACTION_DROP, 0);
+    let goes_on = set(7, 3, 7, ACTION_NEXT, 0x5a);
+    let no_rule = set(7, 4, 7, ACTION_NEXT, 0x5b);
+    let elsewhere = set(8, 5, 7, ACTION_DROP, 0);
+
+    let to = |i, vid| tagged(&frame(mac(i), 0x0800, &udp([10, 0, 0, 1], 53)[14..]), vid);
+    let f = to(1, 7);
+    assert_eq!(esw.host[0].send(&f), std::slice::from_ref(&f), "forwarded");
+    assert_eq!(esw.host[1].recv(), Some(f.clone()), "and its copy");
+    esw.host[1].post(1);
+    assert!(esw.host[0].send(&to(2, 7)).is_empty(), "dropped");
+    let f = to(3, 7);
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.host[1].recv(), Some(f), "by its state");
+    // Of another VLAN, and in another table: neither is there.
+    for f in [to(1, 8), to(5, 7)] {
+        assert!(esw.host[0].send(&f).is_empty());
+        assert_eq!(esw.host[2].recv(), Some(f), "by a miss");
+        esw.host[2].post(1);
+    }
+    assert_eq!(esw.packet_in(), None);
+    let f = to(1, 0xe007);
+    assert_eq!(esw.host[0].send(&f), std::slice::from_ref(&f), "by any priority");
+    assert_eq!(esw.host[1].recv(), Some(f));
+    let f = to(4, 7);
+    assert!(esw.host[0].send(&f).is_empty());
+    assert_eq!(esw.packet_in(), Some((1, f)), "no rule of its state");
+
+    for (at, n) in [(forwards, 2), (drops, 1), (goes_on, 1), (no_rule, 1), (elsewhere, 0)] {
+        assert_eq!(esw.counters_of(CLASS_EXACT, at).0, n);
+    }
+    assert_eq!([0, 1, 2].map(|i| esw.counters(i).0), [7, 1, 2]);
+}
+
+#[test]
+fn a_keyset_past_the_key_or_the_last_is_refused() {
+    let mut esw = Esw::new();
+    let set = keyset(1, &[(KEY_LEN as u8 - 1, 0xff)]);
+    for (cmd, why) in [
+        (keyset(KEYSETS, &[(2, 0xff)]), "a keyset past the last"),
+        (keyset(1, &[(KEY_LEN as u8, 0xff)]), "a byte past the key"),
+        (set[..set.len() - 1].to_vec(), "a keyset cut short"),
+        (head(CLASS_KEYSET, READ, 0), "a read"),
+        (head(CLASS_KEYSET, COMMIT, 0), "a commit"),
+        (Rule::default().exact(KEYSETS as u8, 1, 1).set(0), "a rule by one past the last"),
+    ] {
+        assert_eq!(esw.command(&cmd, COUNTERS_LEN + 1), [ERR], "{why}");
+    }
+    assert_eq!(esw.command(&set, 1), [OK]);
+    assert_eq!(esw.command(&head(CLASS_KEYSET, DEL, 1), 1), [OK]);
+}
+
+/// A frame's keysets are those of the program that parsed it, wherever among
+/// the frames a commit comes: by either, it has an entry, and mixed, none.
+#[test]
+fn a_commit_amid_frames_swaps_the_keysets_with_the_parser() {
+    const N: u64 = 60;
+    let mut both = 0;
+    for at in (0..1200).step_by(100) {
+        let mut esw = Esw::new();
+        let ours = Rule::default().in_chain(0).field(KEY_FLAGS2, &[KEY_VLAN]);
+        let first = Rule::default().in_chain(0).field(KEY_FLAGS2, &[0]);
+        esw.install(0, &ours.exact(1, 1, 1));
+        esw.install(1, &first.exact(1, 2, 1));
+        // Keyset 1 is nothing, from reset.
+        assert_eq!(esw.command(&entry(1, &[0, 7], ACTION_FORWARD, 1), 3)[2..], [OK]);
+        assert_eq!(esw.command(&entry(2, &[], ACTION_FORWARD, 1), 3)[2..], [OK]);
+        esw.write_program(&VLAN_PROGRAM);
+        let tci = KEY_TCI as u8;
+        assert_eq!(esw.command(&keyset(1, &[(tci, 0xff), (tci + 1, 0xff)]), 1), [OK]);
+
+        let f = tagged(&udp([10, 0, 0, 1], 53), 7);
+        common::add_frames(&mut esw.host[0], &[], &vec![f.clone(); N as usize]);
+        let go = common::doorbell(&mut esw.host[0], TXQ);
+        let ack = esw.ecpf.d.buffer(1, true);
+        let cmd = esw.ecpf.d.data(&commit(VLAN_SEL), 0);
+        esw.ecpf.d.add(CTRLQ, &[cmd, ack]);
+        let swap = common::doorbell(&mut esw.ecpf, CTRLQ);
+        esw.host[0].d.dev.rc().queue(&go);
+        esw.host[0].d.dev.rc().run_for(at);
+        esw.ecpf.d.dev.rc().queue(&swap);
+        esw.ecpf.d.dev.rc().run();
+
+        assert_eq!(esw.ecpf.d.mem(ack.addr, 1), [OK]);
+        esw.ecpf.d.drain(CTRLQ);
+        let sent = esw.host[0].d.dev.sent();
+        assert!(sent == vec![f; N as usize], "at {at}: {} sent", sent.len());
+        let (new, old) = (esw.counters(0).0, esw.counters(1).0);
+        assert_eq!(new + old, N, "at {at}");
+        both += u32::from(new > 0 && old > 0);
+    }
+    assert!(both > 2, "{both} commits came amid the frames");
 }

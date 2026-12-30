@@ -11,8 +11,8 @@ virtio_pci = "0.4"
 
 [chip]
 ethernet = true
-# Small, for simulation: the flow table's rules and the connection table's
-# connections; the frames each vport's queue holds, and the packet buffer's
+# Small, for simulation: the flow table's rules and the exact table's
+# entries, CONNS; the frames each vport's queue holds, and the packet buffer's
 # slots, which all the queues' and those under way take; and the buffer's
 # banks, each a 64-byte beat in and one out a cycle. Then of each link's
 # virtqueues: the chains each has under way, the bursts of each kind, the
@@ -30,6 +30,9 @@ TX_BEATS = 64
 RX_FRAMES = 2
 # A frame's key: its bytes, 32, 64 or 128. The driver's rules take 32.
 KEY_BYTES = 32
+# The exact table's match: a value's bytes, picked from the key, 13 or more. A
+# connection's are 13; a flow's over IPv6 are 37.
+EXACT_BYTES = 16
 # The parser's program: its rows, and the headers deep it goes.
 PARSE_ROWS = 32
 PARSE_STEPS = 4
@@ -49,6 +52,7 @@ READS = 64
 TX_BEATS = 1024
 RX_FRAMES = 4
 KEY_BYTES = 64
+EXACT_BYTES = 40
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [chip.pcie]

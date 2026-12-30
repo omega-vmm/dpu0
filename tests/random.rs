@@ -30,9 +30,11 @@ const RULE_LEN: usize = MASK + KEY_LEN;
 const DROP: u8 = 1;
 const CT: u8 = 2;
 const COUNTERS_LEN: usize = 16;
-/// Its commands' class for the connection table, and a connection's length.
-const CLASS_CT: u8 = 1;
-const CONN_LEN: usize = 8 + KEY_LEN;
+/// Its commands' class for the exact table, and a connection's length.
+const CLASS_EXACT: u8 = 1;
+const CONN_LEN: usize = 8 + dpu0::params::EXACT_BYTES as usize;
+/// A connection's result: another lookup, as it is tracked and established.
+const NEXT: [u8; 2] = [4, 3];
 const ZONE: u16 = 9;
 
 /// The vports each rule forwards to, none to drop. Rule i matches the
@@ -181,10 +183,11 @@ impl Bench {
     /// Sets connection `i`, its counters cleared.
     fn connect(&mut self, i: usize) {
         let mut cmd = [0; CONN_LEN];
-        (cmd[0], cmd[1]) = (CLASS_CT, SET);
+        (cmd[0], cmd[1]) = (CLASS_EXACT, SET);
         cmd[6..8].copy_from_slice(&ZONE.to_le_bytes());
-        cmd[8 + 16] = UDP;
-        cmd[8 + 20..8 + 32].copy_from_slice(&tuple(i));
+        cmd[4..6].copy_from_slice(&NEXT);
+        cmd[8] = UDP;
+        cmd[9..21].copy_from_slice(&tuple(i));
         let out = self.command(&cmd, 2);
         let at = u16::from_le_bytes([out[0], out[1]]);
         assert!(self.conn_entries[i].is_none_or(|e| e == at));
@@ -367,12 +370,13 @@ impl Bench {
             // Now and then with commands among them, each its own time.
             match self.rng.below(6) {
                 0 => _ = self.read(0, CT_RULE as u16),
-                1 => _ = self.read(CLASS_CT, self.conn_entries[0].unwrap()),
+                1 => _ = self.read(CLASS_EXACT, self.conn_entries[0].unwrap()),
                 2 => {
                     // One of no frame, whose set another may be in.
                     let mut cmd = [0; CONN_LEN];
-                    (cmd[0], cmd[1], cmd[8 + 16]) = (CLASS_CT, SET, UDP);
-                    cmd[8 + 20] = self.rng.below(256) as u8;
+                    (cmd[0], cmd[1], cmd[8]) = (CLASS_EXACT, SET, UDP);
+                    cmd[4..6].copy_from_slice(&NEXT);
+                    cmd[9] = self.rng.below(256) as u8;
                     self.command(&cmd, 2);
                 }
                 _ => self.run_for(60),
@@ -399,7 +403,7 @@ impl Bench {
         }
         for i in 0..CONNS {
             if let Some(at) = self.conn_entries[i] {
-                assert_eq!(self.read(CLASS_CT, at), self.conn_counts[i], "{i}'s");
+                assert_eq!(self.read(CLASS_EXACT, at), self.conn_counts[i], "{i}'s");
             }
         }
     }
@@ -459,7 +463,7 @@ fn frames_a_cycle_apart_are_each_counted() {
             if round % 2 == 0 {
                 b.read(0, CT_RULE as u16);
             } else {
-                b.read(CLASS_CT, b.conn_entries[2].unwrap());
+                b.read(CLASS_EXACT, b.conn_entries[2].unwrap());
             }
             b.settle();
         }

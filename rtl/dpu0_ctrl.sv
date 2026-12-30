@@ -1,20 +1,27 @@
 // The eSwitch manager's controlq, framed as virtio-net's (virtio 1.4,
 // 5.1.6.5): each chain a command, device-readable, then its result and ack,
 // device-writable. A command, its fields little-endian:
-//   0     class: CLASS_TABLE, the flow table (dpu0_table), or CLASS_CT, the
-//         connection table (dpu0_ct), or CLASS_PARSER, the parser's program
-//         (dpu0_parser)
+//   0     class: CLASS_TABLE, the flow table (dpu0_table), or CLASS_EXACT,
+//         the exact table (dpu0_exact), or CLASS_PARSER, the parser's program
+//         (dpu0_parser), or CLASS_KEYSET, its keysets (dpu0_keysets)
 //   1     command: SET, DEL or READ, or CLASS_PARSER's COMMIT
-//   2-3   entry, but for SET of a connection
+//   2-3   entry, but for SET in the exact table
 // and for SET, a rule, 8 bytes and twice the key's KEY_LEN in all:
-//   4     action: ACTION_FORWARD, ACTION_DROP or ACTION_CT
-//   5     ACTION_CT's chain
-//   6-7   ACTION_FORWARD's vports, bit v vport v's; ACTION_CT's zone
+//   4     action: ACTION_FORWARD, ACTION_DROP, ACTION_CT, to go by its
+//         connection, or ACTION_EXACT, by any entry of the exact table's
+//   5     the chain of ACTION_CT and ACTION_EXACT, for the lookup after
+//   6-7   ACTION_FORWARD's vports, bit v vport v's; the others' table, in the
+//         exact table, which is a connection's zone
 //   8     key (dpu0_pkg), KEY_LEN bytes, then its mask, as many
-// or a connection, 8 bytes and KEY_LEN in all:
-//   4     CONN_REPLY if its tuple is its reply's
-//   6-7   zone
-//   8     key, whose IPv4 protocol, addresses and ports are its tuple
+// where ACTION_EXACT has its keyset in the action's high half; or an entry of
+// the exact table, 8 bytes and EXACT_LEN in all:
+//   4     result: ACTION_FORWARD, ACTION_DROP, or ACTION_NEXT, to look the
+//         frame up in its rule's chain
+//   5     ACTION_FORWARD's vports, or ACTION_NEXT's state for that
+//   6-7   table                     8     value
+// or a keyset, 4 bytes and twice EXACT_LEN in all:
+//   4     for each byte of a value, the key's that it is; then for each, the
+//         bits of that it has, the rest zero
 // or a row of the parser's program (row_t), 36 bytes in all:
 //   4     ROW_DONE | ROW_SLOW | ROW_IHL
 //   5     state                     6     next
@@ -23,18 +30,19 @@
 //   18    the key's flags           19    its KEY_FLAGS2
 //   20-23 sel                       24-35 four fields: src, dst and len,
 //         none with a byte of the key another has
-// The parser's SET and DEL are of the program not in use, which COMMIT, 8
-// bytes in all, puts in use for every frame after it, and the other out:
+// The parser's SET and DEL and the keysets' are of the program not in use,
+// which COMMIT, 8 bytes in all, puts in use for every frame after it, and the
+// other out:
 //   4-7   the first header's sel
-// It has no READ. Else SET puts a rule in the entry, and a connection where
-// the table has a place
-// for it, the one it has if it is there, its counters cleared; its result is
-// a connection's entry, 2 bytes. DEL takes the entry's out; READ's result is
+// They have no READ. Else SET puts a rule in the entry, and a match where the
+// exact table has a place for it, the one it has if it is there, its counters
+// cleared; its result is that entry, 2 bytes. DEL takes the entry's out; READ's result is
 // the entry's counters, its frames then its bytes, 8 bytes each, which are
-// anything for a connection's entry never set. The ack, VIRTIO_NET_OK or VIRTIO_NET_ERR, is the last byte
-// written: after the result if the command was carried out, alone if not,
-// as for a class, command, entry, action or flag unknown, a forward to no
-// vport or one past the last, a connection without a place, or a chain too
+// anything for an exact table's entry never set. The ack, VIRTIO_NET_OK or
+// VIRTIO_NET_ERR, is the last byte written: after the result if the command was
+// carried out, alone if not, as for a class, command, entry, action, keyset or
+// flag unknown, a forward to no vport or one past the last, a byte past the
+// key, a match without a place, or a chain too
 // short for the command or its result. A chain with nothing writable is used as it is.
 module dpu0_ctrl
   import dpu0_pkg::*;
@@ -69,14 +77,16 @@ module dpu0_ctrl
     output logic              busy
 );
 
-  localparam logic [7:0] CLASS_TABLE = 8'd0, CLASS_CT = 8'd1, CLASS_PARSER = 8'd2;
+  localparam logic [7:0] CLASS_TABLE = 8'd0, CLASS_EXACT = 8'd1, CLASS_PARSER = 8'd2,
+                         CLASS_KEYSET = 8'd3;
   localparam logic [7:0] SET = 8'd0, DEL = 8'd1, READ = 8'd2, COMMIT = 8'd3;
-  localparam logic [7:0] ACTION_FORWARD = 8'd0, ACTION_DROP = 8'd1, ACTION_CT = 8'd2;
-  localparam logic [7:0] CONN_REPLY = 8'h01;
+  localparam logic [3:0] ACTION_FORWARD = 4'd0, ACTION_DROP = 4'd1, ACTION_CT = 4'd2,
+                         ACTION_EXACT = 4'd3, ACTION_NEXT = 4'd4;
   localparam logic [7:0] VIRTIO_NET_OK = 8'd0, VIRTIO_NET_ERR = 8'd1;
   localparam logic [7:0] ROW_DONE = 8'h01, ROW_SLOW = 8'h02, ROW_IHL = 8'h04;
   localparam int ROW_LEN = 36, COMMIT_LEN = 8;
-  localparam int HEAD_LEN = 4, SET_LEN = 8 + 2 * KEY_LEN, CONN_LEN = 8 + KEY_LEN;
+  localparam int HEAD_LEN = 4, SET_LEN = 8 + 2 * KEY_LEN, MATCH_LEN = 8 + EXACT_LEN,
+                 PICKS_LEN = 4 + 2 * EXACT_LEN;
   localparam int READ_LEN = 16, PLACE_LEN = 2;
   localparam int BEATS = (8 * SET_LEN + DATA_W - 1) / DATA_W;
 
@@ -90,25 +100,32 @@ module dpu0_ctrl
   logic [BEATS*DATA_W-1:0]  cmd_q;
   logic [127:0]             result_q;
 
-  logic [7:0]  class_, command, action, flags;
+  logic [7:0]  class_, command, flags, data;
+  logic [3:0]  action, set;
   logic [15:0] entry, vports;
-  logic        ct, parser, ok, rule_ok, conn_ok, row_ok, sel_ok, parser_ok, read, place;
+  logic        exact, parser, keyset, ok, rule_ok, match_ok, row_ok, sel_ok, picks_ok, parser_ok,
+               read, place;
 
   assign class_  = cmd_q[7:0];
   assign command = cmd_q[15:8];
   assign entry   = cmd_q[31:16];
-  assign action  = cmd_q[39:32];
+  assign action  = cmd_q[35:32];
+  assign set     = cmd_q[39:36];
+  assign data    = cmd_q[47:40];
   assign flags   = cmd_q[39:32];
   assign vports  = cmd_q[63:48];
-  assign ct      = class_ == CLASS_CT;
+  assign exact   = class_ == CLASS_EXACT;
+  assign keyset  = class_ == CLASS_KEYSET;
   assign parser  = class_ == CLASS_PARSER;
   assign read    = command == READ;
-  assign place   = ct && command == SET;
+  assign place   = exact && command == SET;
   assign rule_ok = chain_rlen >= 32'(SET_LEN) &&
-                   (action == ACTION_DROP || action == ACTION_CT ||
+                   (action == ACTION_EXACT ? set < 4'(KEYSETS) : set == '0) &&
+                   (action == ACTION_DROP || action == ACTION_CT || action == ACTION_EXACT ||
                     action == ACTION_FORWARD && vports != '0 && vports >> VPORTS == '0);
-  assign conn_ok = chain_rlen >= 32'(CONN_LEN) && chain_wlen >= 32'(PLACE_LEN + 1) &&
-                   (flags & ~CONN_REPLY) == '0;
+  assign match_ok = chain_rlen >= 32'(MATCH_LEN) && chain_wlen >= 32'(PLACE_LEN + 1) &&
+                    set == '0 && (action == ACTION_DROP || action == ACTION_NEXT ||
+                    action == ACTION_FORWARD && data != '0 && data >> VPORTS == '0);
 
   // Byte i of the command.
   function automatic logic [7:0] b(int i);
@@ -151,20 +168,35 @@ module dpu0_ctrl
     end
   end
 
+  // A keyset, each byte of it one of the key's.
+  keyset_t picks;
+
+  always_comb begin
+    picks_ok = chain_rlen >= 32'(PICKS_LEN);
+    for (int i = 0; i < EXACT_LEN; i++) begin
+      picks[i] = '{mask: b(4 + EXACT_LEN + i), from: b(4 + i)[KEY_AW-1:0]};
+      if (b(4 + i) >= 8'(KEY_LEN)) picks_ok = 1'b0;
+    end
+  end
+
   assign parser_ok = command == COMMIT ? sel_ok :
                      entry < 16'(PARSE_ROWS) && (command == DEL || command == SET && row_ok);
   assign ok      = chain_rlen < 32'(HEAD_LEN) ? 1'b0 : parser ? parser_ok :
+                   keyset ? entry < 16'(KEYSETS) &&
+                            (command == DEL || command == SET && picks_ok) :
                    (class_ == CLASS_TABLE && entry < 16'(ENTRIES) ||
-                    ct && (place || entry < 16'(CONNS))) &&
-                   (command == SET && (ct ? conn_ok : rule_ok) ||
+                    exact && (place || entry < 16'(CONNS))) &&
+                   (command == SET && (exact ? match_ok : rule_ok) ||
                     command == DEL ||
                     read && chain_wlen >= 32'(READ_LEN + 1));
 
   always_comb begin
     cmd        = '0;
     cmd.valid  = state_q == C_DO && ok;
-    cmd.ct     = ct;
-    cmd.parser = parser;
+    cmd.exact  = exact;
+    cmd.parser = parser || keyset;
+    cmd.keyset = keyset;
+    cmd.picks  = picks;
     cmd.row    = row;
     cmd.sel    = first_sel;
     cmd.op     = command == SET ? OP_SET : command == DEL ? OP_DEL :
@@ -172,12 +204,14 @@ module dpu0_ctrl
     cmd.entry  = entry;
     cmd.key    = cmd_q[8*8+:KEY_W];
     cmd.mask   = cmd_q[8*(8+KEY_LEN)+:KEY_W];
-    cmd.zone   = vports;
-    cmd.reply  = (flags & CONN_REPLY) != '0;
+    cmd.match  = '{number: vports, value: cmd_q[8*8+:8*EXACT_LEN]};
+    cmd.result = '{on: action == ACTION_NEXT, data: action == ACTION_DROP ? 8'd0 : data};
     cmd.action = '{
+        exact:  action == ACTION_CT || action == ACTION_EXACT,
         ct:     action == ACTION_CT,
-        chain:  cmd_q[47:40],
-        zone:   vports,
+        keyset: action == ACTION_EXACT ? set[KEYSET_W-1:0] : KEYSET_CT,
+        chain:  data,
+        number: vports,
         vports: action == ACTION_FORWARD ? vports[7:0] : 8'd0
     };
   end
