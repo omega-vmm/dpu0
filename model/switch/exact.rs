@@ -3,6 +3,7 @@
 
 use super::wire::{Counts, EntryAction, Match, WAYS};
 
+#[derive(Debug)]
 pub(super) struct Exact {
     /// Set after set.
     entries: Vec<Option<(Match, EntryAction)>>,

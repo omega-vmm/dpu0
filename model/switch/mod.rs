@@ -16,10 +16,14 @@ mod parser;
 mod reset_program;
 mod rules;
 mod sizes;
+#[allow(
+    clippy::module_inception,
+    reason = "the folder is the switch's crate too"
+)]
 mod switch;
 #[cfg(test)]
 mod tests;
 pub mod wire;
 
 pub use sizes::Sizes;
-pub use switch::{MAX_FRAME, Output, ReadId, Switch};
+pub use switch::{Output, ReadId, Switch};

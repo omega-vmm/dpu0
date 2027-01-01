@@ -13,7 +13,7 @@ use super::wire::{
 };
 
 /// Where the table is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Memory {
     base: u64,
     sets: u32,
@@ -35,6 +35,7 @@ impl Memory {
 }
 
 /// A set as it was read.
+#[derive(Debug)]
 pub(super) struct Set {
     address: u64,
     entries: [Option<MemoryEntry>; WAYS],

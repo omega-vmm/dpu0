@@ -16,7 +16,7 @@
 
 use super::dma::{Dma, Span, cut};
 use super::queue::{Queue, Regs, total};
-use super::stub::ReadId;
+use super::switch::ReadId;
 use super::virtio::{FEATURES, NO_VECTOR, Registers};
 use crate::params;
 use ohm_sim::Identity;

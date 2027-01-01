@@ -2,7 +2,7 @@
 //! roughly when.
 //!
 //! This is its shell: PCI Express, virtio and Ethernet about the switch's
-//! core, which is `stub` for now. The host's link has the virtio-net
+//! core, which is `switch`. The host's link has the virtio-net
 //! functions, vports 1 and up, and `ecpf` the eSwitch manager, whose queue
 //! pair is the CPU port (`link`); the uplink is vport 0. What each link keeps
 //! resets with it, and the switch with `ecpf`, which loses every frame in it:
@@ -16,7 +16,7 @@
 mod dma;
 mod link;
 mod queue;
-mod stub;
+mod switch;
 mod virtio;
 
 use crate::{ecpf, params};
@@ -25,7 +25,8 @@ use ohm_sim::Links;
 use ohm_sim::bridge::Bus;
 use ohm_sim::model::{Events, Model, Time};
 use std::collections::VecDeque;
-use stub::{Output, Switch};
+use switch::wire::{KEYSETS, MAX_SETS_LOG2, WAYS};
+use switch::{Output, Sizes, Switch};
 
 /// A frame's time through the switch: the RTL's classifier and editor, at
 /// `dpu0_pkg::CLASS_STAGES`, 42, and its buffers, at some 20 cycles of 4 ns.
@@ -34,10 +35,16 @@ const SWITCH: Time = Time::ns(250);
 /// The uplink, then the host's functions.
 const VPORTS: u8 = 2 + crate::IDENTITY.total_vfs as u8;
 
-/// What `rtl/dpu0_pkg.sv` has fixed.
-const KEYSETS: u32 = 4;
-const FLOW_WAYS: u32 = 4;
-const FLOW_SETS_LOG2: u32 = 22;
+const SIZES: Sizes = Sizes {
+    vports: VPORTS,
+    rules: params::ENTRIES as u16,
+    exact_entries: params::CONNS as u16,
+    key_bytes: params::KEY_BYTES as usize,
+    exact_bytes: params::EXACT_BYTES as usize,
+    edits: params::EDITS as u16,
+    parse_rows: params::PARSE_ROWS as u16,
+    parse_steps: params::PARSE_STEPS as u16,
+};
 
 #[derive(Debug)]
 pub struct Dpu0 {
@@ -59,7 +66,7 @@ impl Model for Dpu0 {
         Self {
             host: Link::host(&crate::LINKS[0][0]),
             ecpf: Link::manager(&crate::LINKS[1][0]),
-            switch: Switch,
+            switch: Switch::new(SIZES),
             leaving: Events::default(),
             arrived: VecDeque::new(),
             sent: VecDeque::new(),
@@ -173,11 +180,11 @@ fn register(offset: u64, active: bool) -> u32 {
         regs::CONNS => params::CONNS as u32,
         regs::PARSER => pair(params::PARSE_ROWS, params::PARSE_STEPS as u32),
         regs::KEY => params::KEY_BYTES as u32,
-        regs::EXACT => pair(params::EXACT_BYTES, KEYSETS),
+        regs::EXACT => pair(params::EXACT_BYTES, KEYSETS as u32),
         regs::EDITS => params::EDITS as u32,
         regs::FLOWS => {
-            FLOW_WAYS
-                | FLOW_SETS_LOG2 << regs::FLOWS_LOG2_SHIFT
+            WAYS as u32
+                | u32::from(MAX_SETS_LOG2) << regs::FLOWS_LOG2_SHIFT
                 | u32::from(active) << regs::FLOWS_ACTIVE_SHIFT
         }
         _ => 0,

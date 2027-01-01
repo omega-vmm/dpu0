@@ -19,6 +19,7 @@ pub(super) fn head(frame: &[u8]) -> [u8; HEAD] {
     head
 }
 
+#[derive(Debug)]
 pub(super) struct Parsed {
     pub(super) key: Vec<u8>,
     pub(super) layers: Layers,
@@ -26,11 +27,13 @@ pub(super) struct Parsed {
     pub(super) slow: bool,
 }
 
+#[derive(Debug)]
 struct Program {
     rows: Vec<Option<Row>>,
     keysets: [Keyset; KEYSETS],
 }
 
+#[derive(Debug)]
 pub(super) struct Parser {
     key_bytes: usize,
     steps: u16,

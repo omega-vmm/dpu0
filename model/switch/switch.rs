@@ -24,7 +24,7 @@ use super::wire::{
 };
 
 /// The most bytes of a frame: a longer one is dropped.
-pub const MAX_FRAME: usize = 2048;
+const MAX_FRAME: usize = 2048;
 
 /// The keyset of a connection's match.
 const CONNECTION_KEYSET: u8 = 0;
@@ -56,6 +56,7 @@ pub enum Output {
     Write { address: u64, data: Vec<u8> },
 }
 
+#[derive(Debug)]
 enum Input {
     Frame { vport: u8, frame: Vec<u8> },
     PacketOut { vport: u32, frame: Vec<u8> },
@@ -63,6 +64,7 @@ enum Input {
 }
 
 /// A frame whose rule has it looked up in the exact table.
+#[derive(Debug)]
 struct Lookup {
     vport: u8,
     frame: Vec<u8>,
@@ -76,6 +78,7 @@ struct Lookup {
 }
 
 /// A set that is being read, and the frames that wait for it, in order.
+#[derive(Debug)]
 struct Waiting {
     set: u64,
     lookups: Vec<Lookup>,
@@ -83,6 +86,7 @@ struct Waiting {
 
 /// The switch. Each of its inputs returns what is to be done of it, and of any
 /// before it that waited.
+#[derive(Debug)]
 pub struct Switch {
     sizes: Sizes,
     parser: Parser,
@@ -113,10 +117,6 @@ impl Switch {
             held: VecDeque::new(),
             next_read: 0,
         }
-    }
-
-    pub const fn sizes(&self) -> &Sizes {
-        &self.sizes
     }
 
     /// Whether the exact table is in memory, which it is from its command

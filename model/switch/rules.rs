@@ -3,6 +3,7 @@
 
 use super::wire::{Action, Counts, Rule};
 
+#[derive(Debug)]
 pub(super) struct Rules {
     rules: Vec<Option<Rule>>,
     /// Kept when a rule is deleted, and cleared when one is set.
