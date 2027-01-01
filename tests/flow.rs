@@ -6,7 +6,6 @@ mod common;
 use common::{Esw, VPORTS};
 use dpu0::ecpf::regs::*;
 use dpu0::params;
-use ohm_test::wide::{self, Link};
 use pci_host::{BAR0, Wire};
 use pcie_link::tlp::Request;
 use virtio_bindings::virtio_net::{VIRTIO_NET_ERR, VIRTIO_NET_OK};
@@ -546,57 +545,29 @@ fn commands_the_table_cannot_carry_out_are_refused() {
 }
 
 /// The uplink's frames to a function and its own to the uplink, by rules, at
-/// once, the host's memory 500 cycles off (`ohm_test::wide`): one goes each
-/// way in the cycles 400 Gb/s has for one at 1 GHz, or, of a chip of few
-/// chains, as often as those and their reads, one after another, let it.
+/// once: a ring's worth each way, as many at a time as a queue holds.
 #[test]
 fn offloaded_frames_flow_each_way_at_once() {
     const LEN: usize = 1492;
-    const LATENCY: u64 = 500;
-    /// The clock's, in ps, of 1 GHz.
-    const PERIOD: u64 = 1000;
-    const LINK: Link = Link::ideal(LATENCY * PERIOD);
-    let pace = 31.max(6 * LATENCY / params::CHAINS);
     let mut esw = Esw::new();
     esw.install(0, &Rule::default().ingress(0).forward(1));
     esw.install(1, &Rule::default().ingress(1).forward(0));
-    let n = params::QSIZE as usize;
-    esw.host[0].post(n - common::POSTED);
+    esw.host[0].post(params::QSIZE as usize - common::POSTED);
     let numbered = |dst, i: usize| frame(dst, 0x88b5, &[&i.to_le_bytes()[..], &[7; LEN]].concat());
-    let down: Vec<_> = (0..n).map(|i| numbered(B, i)).collect();
-    let up: Vec<_> = (0..n).map(|i| numbered(A, i)).collect();
-    common::queue_frames(&mut esw.host[0], &[], &up);
-    let (sent, at) = wide::run(&mut esw.host[0].d.dev.rc(), LINK, PERIOD, |rc| {
-        let (mut sent, mut at) = (Vec::new(), Vec::new());
-        let mut coming = down.iter();
-        let mut cycle = 0;
-        while coming.len() > 0 || rc.busy() {
-            if cycle % pace == 0
-                && let Some(f) = coming.next()
-            {
-                rc.eth().push(f.clone());
-            }
-            rc.run_for(1);
-            cycle += 1;
-            let out = rc.eth().take();
-            at.extend(out.iter().map(|_| cycle));
-            sent.extend(out);
-        }
-        (sent, at)
-    });
-    assert!(sent == up, "{} of {n} frames up", sent.len());
-    let got: Vec<_> = std::iter::from_fn(|| esw.host[0].recv()).collect();
-    assert!(
-        got == down,
-        "{} of {n} frames down, {pace} cycles apart",
-        got.len()
-    );
-    // From the first out to the last. Halfway, the chains first read run out
-    // and the engine reads more: a stall of some 500 cycles, once, that a
-    // ring kept full makes up, and that half the ring alone would be mostly
-    // the measure of.
-    let (took, most) = (at[n - 1] - at[0], pace * (n as u64 - 1));
-    assert!(took <= most, "{n} frames up in {took} cycles, not {most}");
+    for first in (0..params::QSIZE as usize).step_by(common::QDEPTH) {
+        let round = first..first + common::QDEPTH;
+        let down: Vec<_> = round.clone().map(|i| numbered(B, i)).collect();
+        let up: Vec<_> = round.map(|i| numbered(A, i)).collect();
+        common::queue_frames(&mut esw.host[0], &[], &up);
+        let mut rc = esw.host[0].d.dev.rc();
+        down.iter().for_each(|f| rc.eth().push(f.clone()));
+        rc.run();
+        assert!(rc.eth().take() == up, "frames up, from {first}");
+        drop(rc);
+        let got: Vec<_> = std::iter::from_fn(|| esw.host[0].recv()).collect();
+        assert!(got == down, "{} frames down, from {first}", got.len());
+        esw.host[0].post(got.len());
+    }
 }
 
 /// A function's driver may reset it whatever the others are doing: while one
@@ -731,8 +702,8 @@ fn the_copies_of_a_frame_give_up_its_slot() {
 
 #[test]
 fn a_full_queue_drops_only_its_copy() {
-    // The host function's buffers, the frames held for it, and its queue.
-    const ROOM: usize = common::POSTED + common::HELD + common::QDEPTH;
+    // The host function's buffers, and its queue.
+    const ROOM: usize = common::POSTED + common::QDEPTH;
     let mut esw = Esw::new();
     esw.install(0, &Rule::default().ingress(0).forward_each(&[1, 2]));
     let frames: Vec<_> = (0..ROOM as u8 + 3)

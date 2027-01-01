@@ -5,7 +5,7 @@
 //!
 //! A transmit chain is a frame behind a `virtio_net_hdr`. One for a function
 //! waits for a receive chain, and goes in it behind a header with only
-//! `num_buffers` set; one too long for its chain is dropped, and the chain used
+//! `num_buffers` set, or is dropped if `QDEPTH` do; one too long for its chain is dropped, and the chain used
 //! empty. Frames shorter than an Ethernet header or longer than `FRAME_MAX` are
 //! dropped either way. The eSwitch manager's have a tag, a DW, ahead of them
 //! both ways, which these lengths leave out.
@@ -34,9 +34,9 @@ const ETH_HLEN: usize = 14;
 const FRAME_MAX: usize = 1514;
 /// The longest command: a rule, its key and its mask.
 const COMMAND_MAX: usize = 8 + 2 * params::KEY_BYTES as usize;
-/// The frames that wait for a function's receive chains, so that one whose
-/// driver is not there does not take all memory. It is not the chip's `QDEPTH`.
-const WAITING: usize = 256;
+/// The frames that wait for a function's receive chains, beyond which one for
+/// it is dropped.
+const WAITING: usize = params::QDEPTH as usize;
 
 const AVAIL_F_NO_INTERRUPT: u8 = 1;
 

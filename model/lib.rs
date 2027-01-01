@@ -10,8 +10,9 @@
 //!
 //! Registers and commands are answered at once, and a frame leaves the switch
 //! `SWITCH` after it is in, or after what it waited for. DMA and the wire take
-//! the time ohm's simulator gives them. Nothing else is counted: no buffer
-//! fills, and nothing waits for its turn.
+//! the time ohm's simulator gives them. A vport's queue holds `QDEPTH` frames,
+//! and drops those past them. Nothing else is counted: nothing waits for its
+//! turn, so how fast frames go here says nothing of a chip's bandwidth.
 
 mod dma;
 mod link;
