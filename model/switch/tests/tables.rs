@@ -1,5 +1,6 @@
 //! Rules, and the exact table in the chip.
 
+use super::super::exact::set_of;
 use super::frames::{A, B, FLOW, Flow, TCP, UDP, ethernet, udp, udp_with};
 use super::*;
 
@@ -300,7 +301,7 @@ fn a_full_set_refuses_a_match() {
             sets.entry(at / 4).or_default().push(at);
             i += 1;
         }
-        let set = of(&b, i).hash() as u16 % (b.sizes.exact_entries / 4);
+        let set = set_of(&of(&b, i), usize::from(b.sizes.exact_entries / 4)) as u16;
         assert_eq!(sets[&set].len(), 4);
         b.done(&Command::DeleteEntry {
             index: sets[&set][2],

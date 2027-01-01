@@ -141,7 +141,7 @@ pub struct Match {
 
 impl Match {
     /// The kernel's `crc32_le`, from 0, of the table's number and the value.
-    /// Its low bits are the set that the match is in.
+    /// Its low bits are the set of the table in memory that the match is in.
     pub fn hash(&self) -> u32 {
         let bytes = self
             .table
