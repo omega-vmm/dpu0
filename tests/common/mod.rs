@@ -5,9 +5,11 @@
 use ohm_test::rc::Port;
 use ohm_test::vfs;
 use ohm_test::wide::On;
-use pci_host::{BAR0, Function, HOST, HOST_SIZE};
+use pci_testing::{BAR0, Function, HOST, HOST_SIZE};
 use pcie_link::tlp::Request;
-use virtio_host::driver::net::{HDR_LEN, Net, TXQ};
+use std::collections::HashMap;
+use virtio_testing::Driver;
+use virtio_testing::driver::net::{GUEST_OFFLOADS, HDR_LEN, Net, TXQ};
 
 /// The chip, on a host as wide as it is when a test says so.
 type Top = On<dpu0::Top>;
@@ -30,14 +32,25 @@ pub(crate) struct Esw {
 /// The driver of each of the host's functions, on `host`'s link, with a
 /// share of its RAM.
 pub(crate) fn host_drivers(host: &Port<Top>) -> Vec<Net<Port<Top>>> {
-    (0..HOST_FNS)
-        .map(|f| {
-            let ram = HOST + f as u64 * HOST_SIZE / HOST_FNS as u64;
-            let mut net = Net::new_in(host.function(f as u8), ram);
-            net.post(POSTED);
-            net
-        })
-        .collect()
+    // All before any starts, as each new one clears rings at the RAM's start.
+    let drivers: Vec<_> = (0..HOST_FNS)
+        .map(|f| Driver::new(host.function(f as u8)))
+        .collect();
+    let start = |(f, mut d): (usize, Driver<_>)| {
+        let share = HOST + f as u64 * HOST_SIZE / HOST_FNS as u64;
+        let used = d.alloc(0, 1);
+        d.alloc(share.saturating_sub(used), 1);
+        for q in 0..d.vqs.len() {
+            d.vqs[q] = d.ring(d.vqs[q].size);
+        }
+        let offered = d.device_features();
+        d.start(offered & !GUEST_OFFLOADS);
+        let rx = HashMap::new();
+        let mut net = Net { d, rx };
+        net.post(POSTED);
+        net
+    };
+    drivers.into_iter().enumerate().map(start).collect()
 }
 
 pub(crate) fn ecpf_driver(ecpf: Port<Top>) -> Net<Port<Top>> {
@@ -78,7 +91,7 @@ impl Esw {
     pub(crate) fn start_host(&mut self) {
         let mut port = self.host[0].d.dev.function(0);
         port.rc().release_link();
-        pci_host::enable_vfs(&mut port, HOST_FNS as u16 - 1);
+        pci_testing::enable_vfs(&mut port, HOST_FNS as u16 - 1);
         self.host = host_drivers(&port);
     }
 

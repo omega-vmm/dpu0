@@ -6,10 +6,10 @@ mod common;
 use common::{Esw, VPORTS};
 use dpu0::ecpf::regs::*;
 use dpu0::params;
-use pci_host::{BAR0, Wire};
+use pci_testing::{BAR0, Wire};
 use pcie_link::tlp::Request;
 use virtio_bindings::virtio_net::{VIRTIO_NET_ERR, VIRTIO_NET_OK};
-use virtio_host::driver::net::TXQ;
+use virtio_testing::driver::net::TXQ;
 
 /// The eSwitch manager's controlq, after its queue pair.
 const CTRLQ: u16 = 2;
@@ -629,7 +629,7 @@ fn a_function_resets_amid_anothers_frames() {
         esw.host[1].d.restart();
         let f = frame(B, 0x88b5, &[9; 60]);
         assert_eq!(esw.host[1].send(&f), [f]);
-        esw.host[1].rx[0].clear();
+        esw.host[1].rx.clear();
         esw.host[1].post(30);
         let f = frame(A, 0x88b5, &[99; 1400]);
         esw.ecpf.arrive(&f);

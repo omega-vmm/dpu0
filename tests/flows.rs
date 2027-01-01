@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Esw, HOST_FNS, QDEPTH, VPORTS, doorbell};
-use pci_host::{HOST, IOVA, pattern};
+use pci_testing::{HOST, IOVA, pattern};
 use pcie_link::tlp::Request;
 use std::collections::{HashMap, VecDeque};
 

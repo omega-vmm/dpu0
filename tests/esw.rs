@@ -7,8 +7,8 @@ mod common;
 
 use common::{Esw, HOST_FNS, POSTED, QDEPTH, VPORTS, doorbell, queue_frames};
 use dpu0::ecpf::regs::{VPORTS as VPORTS_REG, VPORTS_VPORTS_MASK};
-use pci_host::pattern;
-use virtio_host::driver::net::TXQ;
+use pci_testing::pattern;
+use virtio_testing::driver::net::TXQ;
 
 #[test]
 fn the_eswitch_manager_has_a_queue_pair_and_a_controlq_and_counts_the_vports() {

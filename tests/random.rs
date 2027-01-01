@@ -8,10 +8,10 @@
 mod common;
 
 use common::{Esw, HOST_FNS, QDEPTH, VPORTS, doorbell};
-use pci_host::pattern;
+use pci_testing::pattern;
 use pcie_link::tlp::Request;
 use std::collections::HashMap;
-use virtio_host::driver::net::{HDR_LEN, TXQ};
+use virtio_testing::driver::net::{HDR_LEN, TXQ};
 
 /// Places frames go: each vport, then the CPU port.
 const PLACES: usize = VPORTS as usize + 1;

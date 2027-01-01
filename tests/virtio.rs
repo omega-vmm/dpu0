@@ -4,12 +4,12 @@ use dpu0::Top;
 use dpu0::params::QSIZE;
 use ohm_test::rc::Port;
 use ohm_test::vfs;
-use pci_host::Wire;
+use pci_testing::Wire;
 use virtio_bindings::virtio_config::VIRTIO_F_SR_IOV;
 use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
-use virtio_host::Virtio;
-use virtio_host::driver::net::TXQ;
-use virtio_host::suite::net::{self, FEATURES};
+use virtio_testing::Virtio;
+use virtio_testing::driver::net::TXQ;
+use virtio_testing::suite::net::{self, FEATURES};
 
 /// The host's function `f`.
 fn function(f: u8) -> Port<Top> {
@@ -35,12 +35,12 @@ mod host_pf {
     use super::*;
 
     const VIRTIO: Virtio<Port<Top>> = virtio(|| function(0), PF_FEATURES);
-    virtio_host::virtio_conformance!(VIRTIO);
+    virtio_testing::virtio_conformance!(VIRTIO);
 }
 
 mod host_vf {
     use super::*;
 
     const VIRTIO: Virtio<Port<Top>> = virtio(|| function(2), FEATURES);
-    virtio_host::virtio_conformance!(VIRTIO);
+    virtio_testing::virtio_conformance!(VIRTIO);
 }
