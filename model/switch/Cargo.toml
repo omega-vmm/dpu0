@@ -1,0 +1,14 @@
+# The switch on its own, to build and test without ohm or Verilator. The chip's
+# model has it as a module instead, by `mod switch;`.
+[package]
+name = "dpu0-switch"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# tests/ is a module of the library's, not integration tests.
+autotests = false
+
+[lib]
+path = "mod.rs"
+
+[workspace]
