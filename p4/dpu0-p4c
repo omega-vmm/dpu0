@@ -7,7 +7,7 @@ from p4c-bm2-ss if that is on the PATH, or else from P4C's image in Docker. A
 
   NAME.p4b   the program, which `devlink dev flash` has the driver load: a
              header (HEAD); the parser's rows, each as bytes 4 to 35 of a
-             row's command (rtl/dpu0_ctrl.sv); keysets 1 to 3, each the key's
+             row's command (model/switch/wire/parser.rs); keysets 1 to 3, each the key's
              bytes that a value's are and then the bits of each; and the
              rules of the program's own, its tables' defaults, each the four
              bytes of its action, bytes 4 to 47 of its edit's command, its
@@ -47,7 +47,7 @@ from dpu0_tables import (
 
 P4C = "p4lang/p4c@sha256:902b9000d35e3ebade26b87c33769691ff53c781b605b7b2ec7a62da34bfe17a"
 
-# The parser (rtl/dpu0_pkg.sv): the header's bytes a step sees, those of a
+# The parser (model/switch/wire/parser.rs): the header's bytes a step sees, those of a
 # frame it has, those it matches, the fields it copies, and its states.
 WINDOW = 32
 BEAT = 64

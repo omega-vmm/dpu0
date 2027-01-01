@@ -1,18 +1,16 @@
-//! The exact table in the DPU's memory, as `dpu0_flows` has it, with the one
-//! on the chip its cache: frames of more connections than a set of the cache
-//! takes, so that each evicts another's, come where their entries say, each
-//! connection's in order and every one counted, whatever the memory's latency,
-//! while entries are changed under them.
+//! The exact table in the DPU's memory: frames of connections that share its
+//! sets come where their entries say, each connection's in order and every one
+//! counted, whatever the memory's latency, while entries are changed under them.
 
 mod common;
 
 use common::{Esw, HOST_FNS, QDEPTH, VPORTS, doorbell};
-use pci_host::{HOST, IOVA, pattern};
+use pci_testing::{HOST, IOVA, pattern};
 use pcie_link::tlp::Request;
 use std::collections::{HashMap, VecDeque};
 
 const CTRLQ: u16 = 2;
-/// `dpu0_ctrl`'s classes, commands and actions.
+/// The controlq's classes, commands and actions.
 const CLASS_TABLE: u8 = 0;
 const CLASS_EXACT: u8 = 1;
 const CLASS_FLOWS: u8 = 5;
@@ -27,7 +25,6 @@ const ERR: u8 = 1;
 
 const KEY_LEN: usize = dpu0::params::KEY_BYTES as usize;
 const EXACT_LEN: usize = dpu0::params::EXACT_BYTES as usize;
-const PARK: usize = dpu0::params::PARK as usize;
 const COUNTERS_LEN: usize = 16;
 /// The registers of the table in memory, and of the frames it has dropped.
 const FLOWS: u64 = 0x64;
@@ -36,16 +33,11 @@ const LOST: u64 = 0x68;
 /// A set of the table in memory: `WAYS` entries of `LEN` bytes.
 const WAYS: usize = 4;
 const LEN: usize = 64;
-/// Those of the cache.
-const CACHE_WAYS: usize = 4;
 
 const ZONE: u16 = 9;
 const UDP: u8 = 17;
 /// Where in a frame its number is, after its ports.
 const ID: usize = 38;
-
-/// The connections there are, as bits of their number.
-const CONN_BITS: usize = 24;
 
 /// Connection `i`'s protocol, addresses and ports, a value of the table.
 fn value(i: usize) -> [u8; EXACT_LEN] {
@@ -82,41 +74,11 @@ impl Rng {
     }
 }
 
-/// The connections of `sets` sets of the cache, `each` to a set. A set is
-/// linear in the match, as `dpu0_exact` hashes it, so a chip without a table in
-/// memory tells it by those of one bit.
-fn crowded(sets: usize, each: usize) -> Vec<usize> {
-    let mut esw = Esw::new();
-    let mut probe = |i: usize| {
-        let [lo, hi] = ZONE.to_le_bytes();
-        let cmd = [&[CLASS_EXACT, SET, 0, 0, FORWARD, 1, lo, hi][..], &value(i)].concat();
-        let out = command(&mut esw, &cmd, 3);
-        assert_eq!(out[2..], [OK]);
-        let [lo, hi] = [out[0], out[1]];
-        assert_eq!(command(&mut esw, &[CLASS_EXACT, DEL, lo, hi], 1), [OK]);
-        usize::from(u16::from_le_bytes([lo, hi])) / CACHE_WAYS
-    };
-    let none = probe(0);
-    let bits: Vec<usize> = (0..CONN_BITS).map(|k| probe(1 << k) ^ none).collect();
-    let set = |i: usize| {
-        let of = bits.iter().enumerate().filter(|(k, _)| i >> k & 1 == 1);
-        of.fold(none, |set, (_, bit)| set ^ bit)
-    };
-    let mut by_set = HashMap::<usize, Vec<usize>>::new();
-    let mut found = Vec::new();
-    for i in 0..1 << CONN_BITS {
-        let conns = by_set.entry(set(i)).or_default();
-        conns.push(i);
-        if conns.len() == each {
-            // As the chip has them.
-            assert!(conns.iter().all(|&c| probe(c) == set(i)));
-            found.extend(conns.iter());
-            if found.len() == sets * each {
-                return found;
-            }
-        }
-    }
-    unreachable!()
+/// The first `each` connections of each of the first `sets` sets, of a table
+/// of `1 << log2` in memory.
+fn crowded(sets: usize, each: usize, log2: u8) -> Vec<usize> {
+    let of = |set| (0..).filter(move |&i| set_of(i, 1 << log2) == set);
+    (0..sets).flat_map(|set| of(set).take(each)).collect()
 }
 
 /// What the device writes for `cmd`, given `room` bytes to.
@@ -242,12 +204,17 @@ impl Bench {
         (at(0), at(8))
     }
 
-    /// What the chip has of its counts, if it is cached.
+    /// What the chip has of its counts, if it has not written them to memory.
     fn cached(&mut self, i: usize) -> Option<(u64, u64)> {
         let out = self.of(READ, i, COUNTERS_LEN + 1);
         assert_eq!(out[COUNTERS_LEN..], [OK]);
         let at = |a: usize| u64::from_le_bytes(out[a..a + 8].try_into().unwrap());
         (at(0) != u64::MAX).then(|| (at(0), at(8)))
+    }
+
+    /// Its counts as the driver has them: the chip's, or else those in memory.
+    fn counts(&mut self, i: usize) -> (u64, u64) {
+        self.cached(i).unwrap_or_else(|| self.stored(i))
     }
 
     /// A frame of connection `i`, which is to go to `to`.
@@ -316,15 +283,14 @@ impl Bench {
 }
 
 #[test]
-fn a_miss_is_filled_from_memory_and_then_hits() {
+fn frames_go_by_their_entries_in_memory_and_are_counted() {
     let mut b = Bench::new(0, 4);
     assert_eq!(b.esw.reg(FLOWS), 1 << 16 | 22 << 8 | WAYS as u32);
     b.set(3, Some(2));
-    assert_eq!(b.cached(3), None);
+    assert_eq!(b.counts(3), (0, 0));
     b.send(3, Some(2));
     b.settle();
-    assert_eq!(b.cached(3), Some((1, 64)));
-    assert_eq!(b.stored(3), (0, 0), "written only once it is let go of");
+    assert_eq!(b.counts(3), (1, 64));
     b.send(3, Some(2));
     b.send(4, Some(CPU));
     b.settle();
@@ -332,10 +298,10 @@ fn a_miss_is_filled_from_memory_and_then_hits() {
     assert_eq!(b.got[CPU], [2], "one of no entry");
     assert_eq!(b.of(DEL, 3, 1), [OK]);
     assert_eq!(b.cached(3), None);
-    assert_eq!(b.stored(3), (2, 128));
+    assert_eq!(b.stored(3), (2, 128), "in memory once it is let go of");
     b.send(3, Some(2));
     b.settle();
-    assert_eq!(b.cached(3), Some((3, 192)), "from what was in memory");
+    assert_eq!(b.counts(3), (3, 192), "on from what was in memory");
 }
 
 #[test]
@@ -362,24 +328,24 @@ fn commands_it_cannot_carry_out_are_refused() {
     assert_eq!(b.start(4, base), [ERR], "an entry with no place in it");
 }
 
-/// Twice the connections that their sets of the cache take, so that they evict
-/// each other, with entries changed, taken out and put back among them.
+/// Sets full of connections, with entries changed, taken out and put back among
+/// their frames.
 #[test]
-fn connections_that_evict_each_other_keep_their_order_and_counts() {
-    let conns = crowded(2, 2 * CACHE_WAYS);
+fn connections_that_share_sets_keep_their_order_and_counts() {
+    let conns = crowded(4, WAYS, 5);
     std::thread::scope(|s| {
         for t in 0..8 {
             let conns = &conns;
             s.spawn(move || {
                 for seed in (t..48).step_by(8) {
-                    evicting(seed, conns);
+                    sharing(seed, conns);
                 }
             });
         }
     });
 }
 
-fn evicting(seed: u64, conns: &[usize]) {
+fn sharing(seed: u64, conns: &[usize]) {
     let mut b = Bench::new(seed, 5);
     let mut to = HashMap::new();
     let mut counts = HashMap::<usize, u64>::new();
@@ -390,8 +356,8 @@ fn evicting(seed: u64, conns: &[usize]) {
     }
     for _ in 0..40 {
         b.weather();
-        // No more than may wait, or than a queue holds.
-        for _ in 0..PARK.min(QDEPTH) {
+        // No more than a queue holds.
+        for _ in 0..QDEPTH {
             // Mostly of a few, for frames that follow their own.
             let most = [conns.len(), 6, 6][b.rng.below(3)];
             let i = conns[b.rng.below(most)];
@@ -442,38 +408,25 @@ fn evicting(seed: u64, conns: &[usize]) {
     }
 }
 
-/// Frames a cycle apart, more than may wait: those with no place are dropped,
-/// and every other is counted by its entry, in memory or not. In a table of
-/// four sets, nearly every entry evicted is of the set that another waits for.
+/// Frames a cycle apart, of four sets that are full: however many wait for
+/// them, every one is counted.
 #[test]
-fn frames_with_no_place_to_wait_are_dropped_and_counted() {
+fn every_frame_of_a_burst_is_counted() {
     const LOG2: u8 = 2;
-    let each = 2 * CACHE_WAYS;
-    let all = crowded(2, 4 * each);
-    let mut full = [0; 1 << LOG2];
-    let mut conns: Vec<usize> = Vec::new();
-    for (n, &i) in all.iter().enumerate() {
-        // As many of each set of the cache, and all with a place in memory.
-        let set = set_of(i, full.len());
-        if conns.len() < (1 + n / (4 * each)) * each && full[set] < WAYS {
-            full[set] += 1;
-            conns.push(i);
-        }
-    }
-    assert_eq!(conns.len(), 2 * each);
+    let conns = crowded(1 << LOG2, WAYS, LOG2);
     std::thread::scope(|s| {
         for t in 0..8 {
             let conns = &conns;
             s.spawn(move || {
                 for seed in (t..32).step_by(8) {
-                    overrun(seed, conns, LOG2);
+                    burst(seed, conns, LOG2);
                 }
             });
         }
     });
 }
 
-fn overrun(seed: u64, conns: &[usize], log2: u8) {
+fn burst(seed: u64, conns: &[usize], log2: u8) {
     let mut b = Bench::new(seed, log2);
     for &i in conns {
         b.set(i, None);
@@ -499,39 +452,52 @@ fn overrun(seed: u64, conns: &[usize], log2: u8) {
         assert_eq!(b.of(DEL, i, 1), [OK]);
         counted += b.stored(i).0 as usize;
     }
-    let lost = b.lost();
-    assert!(lost > 0, "seed {seed}: none waited too many");
-    assert_eq!(counted + lost, b.sent.len(), "seed {seed}");
+    assert_eq!(b.lost(), 0, "seed {seed}");
+    assert_eq!(counted, b.sent.len(), "seed {seed}");
 }
 
-/// A connection's frames wait for its own entry alone: once that is there, no
-/// others' misses, one after another, keep them waiting.
+/// A connection's frames wait for its own entry alone, and not for those of
+/// others, however long they take.
 #[test]
-fn a_busy_connection_is_not_held_up_by_others_misses() {
+fn a_connection_is_not_held_up_by_anothers_read() {
+    let mut b = Bench::new(0, 5);
+    assert_ne!(set_of(1, b.sets), set_of(2, b.sets));
+    b.set(1, Some(1));
+    b.set(2, Some(2));
+    b.esw.ecpf.d.dev.rc().set_latency(10_000);
+    b.send(1, Some(1));
+    // Until it waits, its set read.
+    b.run_for(150);
+    b.esw.ecpf.d.dev.rc().set_latency(0);
+    b.send(2, Some(2));
+    b.run_for(3000);
+    assert!(b.esw.host[1].recv().is_some(), "held up");
+    assert_eq!(b.esw.host[0].recv(), None, "its entry not yet read");
+    b.settle();
+    assert_eq!(b.got[1], [0]);
+    assert_eq!((b.counts(1), b.counts(2)), ((1, 64), (1, 64)));
+}
+
+/// A connection's frames among those of no entry, each a read of its own.
+#[test]
+fn a_busy_connection_among_others_misses_loses_no_frame() {
     let mut b = Bench::new(0, 5);
     b.esw.ecpf.d.dev.rc().set_latency(400);
     b.set(1, None);
-    let mut early = 0;
-    let mut other = 1000;
     for n in 0..1500 {
         b.send(1, None);
         if n % 100 == 0 {
-            // Of no entry, and so a read each.
-            b.send(other, Some(CPU));
-            other += 1;
+            b.send(1000 + n, Some(CPU));
         }
         b.run_for(4);
-        if n == 300 {
-            early = b.lost();
-        }
         if n % 500 == 0 {
             b.esw.ecpf.post(8);
         }
     }
     b.settle();
-    assert_eq!(b.lost(), early, "frames dropped once its entry was there");
+    assert_eq!(b.lost(), 0);
     assert_eq!(b.got[CPU].len(), 15);
-    assert_eq!(b.cached(1).unwrap().0 as usize + early, 1500);
+    assert_eq!(b.counts(1).0, 1500);
 }
 
 /// An entry changed while its frames keep coming: once the command that lets
@@ -546,7 +512,7 @@ fn a_change_is_taken_by_every_frame_after_its_command() {
         let new = 1 + (round + 1) % HOST_FNS;
         b.set(1, Some(new));
         assert_eq!(b.of(DEL, 1, 1), [OK]);
-        for _ in 0..PARK.min(QDEPTH) / 2 {
+        for _ in 0..QDEPTH / 2 {
             late.push_back(b.sent.len());
             b.send(1, Some(new));
             b.run_for(3);
@@ -558,7 +524,7 @@ fn a_change_is_taken_by_every_frame_after_its_command() {
 }
 
 /// The same, with the old entry read before it was changed and on its way for
-/// longer than the command takes: it is not to be cached after that.
+/// longer than the command takes: no frame after that goes by it.
 #[test]
 fn an_old_entry_still_on_its_way_is_not_taken_after_a_change() {
     for early in 0..24 {
@@ -586,17 +552,17 @@ fn an_old_entry_still_on_its_way_is_not_taken_after_a_change() {
 }
 
 /// Frames that go back right behind a command that lets go of their entry: each
-/// is counted, in what was let go of or in what is read again.
+/// is counted.
 #[test]
 fn frames_right_behind_a_command_are_counted_too() {
-    let conns = crowded(1, 2);
+    let conns = crowded(1, 2, 5);
     for gap in 0..16 {
         let mut b = Bench::new(0, 5);
         b.set(conns[0], Some(1));
         b.set(conns[1], Some(2));
         b.send(conns[1], Some(2));
         b.settle();
-        // One to wait for memory, and those of the entry cached behind it: one
+        // One to wait for memory, and those of its set behind it: one
         // that the command waits for, and more that come meanwhile.
         b.esw.ecpf.d.dev.rc().set_latency(1200);
         b.send(conns[0], Some(1));
@@ -616,34 +582,28 @@ fn frames_right_behind_a_command_are_counted_too() {
     }
 }
 
-/// Frames whose entries are cached as they are looked up, while one that comes
-/// back evicts one of them, at every distance from it.
+/// Frames of a set that is being read for one before them, at every distance
+/// from it.
 #[test]
-fn a_cached_entry_evicted_as_its_frame_is_parked_is_read_again() {
-    let conns = crowded(1, CACHE_WAYS + 1);
+fn frames_behind_a_read_of_their_set_are_all_counted() {
+    let conns = crowded(1, WAYS, 5);
     let mut b = Bench::new(0, 5);
     for &i in &conns {
         b.set(i, Some(1));
     }
-    let mut n = vec![0; conns.len()];
     for round in 0..240 {
-        // All cached but one, whose frame is first.
-        let absent = (0..conns.len())
-            .find(|&c| b.cached(conns[c]).is_none())
-            .unwrap();
-        b.send(conns[absent], Some(1));
-        n[absent] += 1;
+        let first = round % conns.len();
+        b.send(conns[first], Some(1));
         b.run_for(1 + round % 120);
-        for c in (0..conns.len()).filter(|&c| c != absent) {
+        for c in (0..conns.len()).filter(|&c| c != first) {
             b.send(conns[c], Some(1));
-            n[c] += 1;
         }
         b.settle();
     }
     assert_eq!(b.got[1].len(), 240 * conns.len());
-    for (c, &i) in conns.iter().enumerate() {
+    for &i in &conns {
         assert_eq!(b.of(DEL, i, 1), [OK]);
-        assert_eq!(b.stored(i).0, n[c], "{i}'s");
+        assert_eq!(b.stored(i).0, 240, "{i}'s");
     }
 }
 
@@ -653,19 +613,19 @@ fn a_reset_lets_go_of_the_memory() {
     let mut b = Bench::new(0, 5);
     b.esw.ecpf.d.dev.rc().set_latency(500);
     b.set(1, Some(1));
-    for _ in 0..PARK / 2 {
+    for _ in 0..QDEPTH / 2 {
         b.send(1, Some(1));
     }
     b.run_for(120);
     b.esw.ecpf.d.reset();
     b.esw.ecpf.d.dev.rc().run();
     assert_eq!(b.esw.reg(FLOWS) >> 16, 0, "still in use");
-    assert_eq!(b.cached_entries_written(), 0);
+    assert_eq!(b.counted_in_memory(), 0);
 }
 
 impl Bench {
     /// The frames counted in memory.
-    fn cached_entries_written(&mut self) -> u64 {
+    fn counted_in_memory(&mut self) -> u64 {
         let conns: Vec<_> = self.places.keys().copied().collect();
         conns.into_iter().map(|i| self.stored(i).0).sum()
     }

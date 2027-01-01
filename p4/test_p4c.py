@@ -4,8 +4,9 @@
 A program compiled must give a frame the key that its P4 does, and have it go
 where that does. Random frames go through both, and through tables of random
 entries: the P4 by p4c's JSON, a header, a select and a table at a time, and
-the chip's as rtl/dpu0_parser.sv and rtl/dpu0_classify.sv take them. The RTL's own tests load what is
-compiled here (tests/flow.rs), so that the model is the chip's."""
+the chip's as model/switch/parser.rs and model/switch/switch.rs take them. The
+chip's own tests load what is compiled here (tests/flow.rs), so that what these
+take the chip to do is what it does."""
 
 import importlib.machinery
 import importlib.util
@@ -70,7 +71,7 @@ def csum16(data):
 
 
 def edited(frame, layers, edit):
-    """`frame` once rtl/dpu0_edit.sv has done `edit`, by its command."""
+    """`frame` once model/switch/edit.rs has done `edit`, by its command."""
     was = frame[:64].ljust(64, b"\0")
     out, data, words = bytearray(was), edit[20:], set()
     for how, dst, n, src in [edit[i : i + 4] for i in range(4, 20, 4)]:
