@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: omega-vmm/ohm/.github/actions/setup@a99c530c667856cd394e43700045d782204c42e4
+      - uses: omega-vmm/ohm/.github/actions/setup@99d7b0683755acb4ff28a6f1a6dd9bfe97bc45eb
       - run: ohm check
       - run: ohm --config 400g check
 
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: omega-vmm/ohm/.github/actions/setup@a99c530c667856cd394e43700045d782204c42e4
+      - uses: omega-vmm/ohm/.github/actions/setup@99d7b0683755acb4ff28a6f1a6dd9bfe97bc45eb
       - run: ohm ci --model
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: omega-vmm/ohm/.github/actions/setup@a99c530c667856cd394e43700045d782204c42e4
+      - uses: omega-vmm/ohm/.github/actions/setup@99d7b0683755acb4ff28a6f1a6dd9bfe97bc45eb
       - run: ohm --config 400g test --sim --model
 
   p4:
