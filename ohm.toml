@@ -3,31 +3,18 @@ name = "dpu0"
 version = "0.1.0"
 
 [dependencies]
-fifo = "0.1"
-rr_arb = "0.1"
-sdpram = "0.1"
-spram = "0.2"
 virtio_pci = "0.4"
 
 [chip]
 ethernet = true
-# Small, for simulation: the flow table's rules and the exact table's
-# entries, CONNS; the frames each vport's queue holds, and the packet buffer's
-# slots, which all the queues' and those under way take; and the buffer's
-# banks, each a 64-byte beat in and one out a cycle. Then of each link's
-# virtqueues: the chains each has under way, the bursts of each kind, the
-# transmit buffer's beats, and the frames held for each function.
+# Small, for simulation: a virtqueue's descriptors, the flow table's rules, the
+# exact table's entries in the chip, CONNS, and the frames each vport's queue
+# holds.
 [chip.params]
 QSIZE = 128
 ENTRIES = 16
 CONNS = 1024
 QDEPTH = 8
-SLOTS = 128
-BANKS = 1
-CHAINS = 4
-READS = 4
-TX_BEATS = 64
-RX_FRAMES = 2
 # A frame's key: its bytes, 32, 64 or 128. The driver's rules take 32.
 KEY_BYTES = 32
 # The exact table's match: a value's bytes, picked from the key, 13 or more. A
@@ -35,30 +22,19 @@ KEY_BYTES = 32
 EXACT_BYTES = 16
 # The edits that what forwards a frame can have done to its headers.
 EDITS = 64
-# The frames that may wait for their entry of the exact table in memory.
-PARK = 16
 # The parser's program: its rows, and the headers deep it goes.
 PARSE_ROWS = 32
 PARSE_STEPS = 4
 
-# For a 400 Gb/s uplink at 1 GHz: 400 Gb/s from it and 400 from the host are
-# 100 bytes a cycle into the packet buffer, and as many out; and the host's
-# memory is some 500 cycles away.
+# The tables and queues of a DPU with a 400 Gb/s uplink.
 [chip.config.400g.params]
 QSIZE = 256
 ENTRIES = 64
 CONNS = 32768
 QDEPTH = 32
-SLOTS = 256
-BANKS = 4
-CHAINS = 128
-READS = 64
-TX_BEATS = 1024
-RX_FRAMES = 4
 KEY_BYTES = 64
 EXACT_BYTES = 40
 EDITS = 1024
-PARK = 32
 
 # The host's virtio-net PF and its VFs, vports 1 to 3 of the eSwitch.
 [chip.pcie]

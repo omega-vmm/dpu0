@@ -1,7 +1,7 @@
 """A P4 program's tables, on dpu0's: which of the chip's lookups each takes,
 for dpu0-p4c, and the entries that are put in them, for dpu0-p4ctl.
 
-A frame has three lookups (rtl/dpu0_classify.sv): in the flow table, a
+A frame has three lookups (model/switch/switch.rs): in the flow table, a
 ternary one, in chain 0; in the exact table; and in the flow table again, in
 a chain. A P4 table takes one of them, and is told from the others there by
 its chain, or by its number and its keyset in the exact table. A table of
@@ -16,7 +16,7 @@ path, which v1model has no word for.
 
 One that forwards may rewrite headers too: whole bytes of them, to a parameter,
 a constant or other such bytes, or a byte by adding a constant. The chip does
-it by an edit (rtl/dpu0_edit.sv), which the entry has, of headers whose start
+it by an edit (model/switch/edit.rs), which the entry has, of headers whose start
 the parser marks. A P4's update_checksum of an IPv4 header is by what the edit
 changes, so that a checksum wrong before is wrong after. A write from a header
 that a frame has not is not done. A frame is taken to have the header it starts
@@ -30,7 +30,7 @@ VOID_NUMBER, VOID_CHAIN = 0xFFFF, 0xFF
 VALID = "$valid$"
 
 # An edit: its writes, its data's bytes, the layers of a frame, and its
-# command's length after the edit's number (rtl/dpu0_ctrl.sv).
+# command's length after the edit's number (model/switch/wire/edit.rs).
 EDIT_OPS, EDIT_DATA, LAYERS = 4, 24, 4
 EDIT_LEN = 4 + 4 * EDIT_OPS + EDIT_DATA
 OP_COPY, OP_ADD = 1, 2

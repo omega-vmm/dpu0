@@ -5,10 +5,11 @@
 //!
 //! A transmit chain is a frame behind a `virtio_net_hdr`. One for a function
 //! waits for a receive chain, and goes in it behind a header with only
-//! `num_buffers` set, or is dropped if `QDEPTH` do; one too long for its chain is dropped, and the chain used
-//! empty. Frames shorter than an Ethernet header or longer than `FRAME_MAX` are
-//! dropped either way. The eSwitch manager's have a tag, a DW, ahead of them
-//! both ways, which these lengths leave out.
+//! `num_buffers` set; it is dropped if `QDEPTH` wait already. One too long for
+//! its chain is dropped, and the chain used empty. Frames shorter than an
+//! Ethernet header or longer than `FRAME_MAX` are dropped either way. The
+//! eSwitch manager's have a tag, a DW, ahead of them both ways, which these
+//! lengths leave out.
 //!
 //! A queue does a chain at a time and the queues take no turns, as what they
 //! share has no limit here. A function without Bus Master Enable begins no

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
  * The exact table's entries: in this memory, table_entries of them at most,
- * of which the eSwitch then caches those in use (dpu0_flows), or without it
+ * of which the eSwitch may cache those in use, or without it
  * in the eSwitch alone. In memory it is a hash table of sets, by the CRC-32
  * of a table's number and a match's value, whose entries this writes and the
  * eSwitch reads, but for their counts, which it writes as it lets go of them.

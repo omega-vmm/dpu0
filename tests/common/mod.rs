@@ -17,7 +17,7 @@ pub(crate) const VPORTS: u16 = 1 + HOST_FNS as u16;
 pub(crate) const POSTED: usize = 4;
 /// The frames each vport's queue and the CPU port's hold.
 pub(crate) const QDEPTH: usize = dpu0::params::QDEPTH as usize;
-/// The CPU port's tag ahead of each frame, as `dpu0_esw` has it.
+/// The CPU port's tag ahead of each frame.
 const TAG_LEN: usize = 4;
 
 /// The host's functions, and the eSwitch manager, whose queue pair is the

@@ -3,8 +3,7 @@
 //! wherever its rule sends it, by its connection or not, and nowhere else,
 //! and is counted, while rules and connections are set and read. Then the
 //! same with queues overrun, and with either link or both reset at random,
-//! which may lose frames but not change them. The RTL checks the packet buffer's slots all the while
-//! (`dpu0_esw_check`).
+//! which may lose frames but not change them.
 
 mod common;
 
@@ -23,7 +22,7 @@ const UPLINK: usize = 0;
 const KEY_LEN: usize = dpu0::params::KEY_BYTES as usize;
 const MASK: usize = 8 + KEY_LEN;
 const CTRLQ: u16 = 2;
-/// `dpu0_ctrl`'s commands on the flow table: a rule's length and actions.
+/// The controlq's commands on the flow table: a rule's length and actions.
 const SET: u8 = 0;
 const READ: u8 = 2;
 const RULE_LEN: usize = MASK + KEY_LEN;
@@ -552,7 +551,7 @@ fn resets_lose_frames_but_change_none() {
             // The host's link too, and out of reset after the DPU's.
             let both = ecpf && b.rng.below(2) == 0;
             // A reset of the DPU's link cuts frames on the uplink short,
-            // each way (dpu0_esw), so none are there for one.
+            // each way, so none are there for one.
             let (sources, rules): (&[_], &[_]) = if ecpf {
                 (&[1, 2, 3, CPU], &[0, 1, MISS, TRACKED])
             } else {

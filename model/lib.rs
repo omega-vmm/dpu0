@@ -29,8 +29,8 @@ use std::collections::VecDeque;
 use switch::wire::{KEYSETS, MAX_SETS_LOG2, WAYS};
 use switch::{Output, Sizes, Switch};
 
-/// A frame's time through the switch: the RTL's classifier and editor, at
-/// `dpu0_pkg::CLASS_STAGES`, 42, and its buffers, at some 20 cycles of 4 ns.
+/// A frame's time through the switch, an estimate: some 60 cycles of 4 ns, for
+/// a pipeline that parses, looks up and edits it, and its buffers.
 const SWITCH: Time = Time::ns(250);
 
 /// The uplink, then the host's functions.

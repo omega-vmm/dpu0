@@ -10,7 +10,7 @@ use pcie_link::tlp::Request;
 use std::collections::{HashMap, VecDeque};
 
 const CTRLQ: u16 = 2;
-/// `dpu0_ctrl`'s classes, commands and actions.
+/// The controlq's classes, commands and actions.
 const CLASS_TABLE: u8 = 0;
 const CLASS_EXACT: u8 = 1;
 const CLASS_FLOWS: u8 = 5;

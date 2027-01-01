@@ -14,7 +14,7 @@ use virtio_host::driver::net::TXQ;
 /// The eSwitch manager's controlq, after its queue pair.
 const CTRLQ: u16 = 2;
 
-/// A command, as `dpu0_ctrl` lays it out.
+/// A command, as `model/switch/wire` lays it out.
 const CLASS_TABLE: u8 = 0;
 const CLASS_EXACT: u8 = 1;
 const CLASS_PARSER: u8 = 2;
@@ -36,7 +36,7 @@ const ROW_IHL: u8 = 1 << 2;
 /// `READ`'s result: frames and bytes.
 const COUNTERS_LEN: usize = 16;
 
-/// A frame's key, as `dpu0_pkg` lays it out.
+/// A frame's key, as `model/switch/wire` lays it out.
 const KEY_LEN: usize = params::KEY_BYTES as usize;
 /// A value's bytes in the exact table, and the keysets that pick them from the
 /// key.
@@ -960,7 +960,7 @@ fn a_reset_of_the_eswitch_manager_empties_the_connection_table() {
     assert_eq!(esw.packet_in(), Some((1, f)));
 }
 
-/// A row of the parser's program, as `dpu0_ctrl` lays it out.
+/// A row of the parser's program, as `model/switch/wire` lays it out.
 #[derive(Clone, Copy, Debug, Default)]
 struct Row {
     flags: u8,
@@ -1618,7 +1618,7 @@ fn a_commit_amid_frames_swaps_the_keysets_with_the_parser() {
     assert!(both > 2, "{both} commits came amid the frames");
 }
 
-/// A write of an edit's, as `dpu0_ctrl` lays it out.
+/// A write of an edit's, as `model/switch/wire` lays it out.
 #[derive(Clone, Copy, Debug, Default)]
 struct Op {
     copy: bool,

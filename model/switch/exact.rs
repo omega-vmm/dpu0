@@ -145,12 +145,12 @@ mod tests {
     }
 
     #[test]
-    fn a_match_is_in_the_set_that_the_chip_has_it_in() {
+    fn a_match_has_the_set_of_its_polynomial() {
         let of = Match {
             table: 9,
             value: (1..=16).collect(),
         };
-        // By the masks of rtl/dpu0_exact.sv.
+        // Worked out apart from this code.
         assert_eq!(set_of(&of, 1 << 8), 11);
         assert_eq!(set_of(&of, 1 << 13), 3963);
     }

@@ -6,7 +6,7 @@
  * controller 1: c1pf0 and c1pf0vfN, as a BlueField's.
  *
  * The representors share the manager's queue pair, the eSwitch's CPU port,
- * each frame on it behind a tag naming a vport (dpu0_esw): a frame received
+ * each frame on it behind a tag naming a vport: a frame received
  * is a packet-in from that vport, up its representor, and a frame sent a
  * packet-out to it.
  *
@@ -19,20 +19,21 @@
  * A tc flower rule on a representor's ingress, matching what of a frame
  * the eSwitch's key holds and mirroring and redirecting to representors
  * or dropping, goes in the eSwitch's flow table by a command on the controlq
- * (dpu0_ctrl), to take the represented vport's frames from then on; a frame
- * no rule takes still comes up its representor. The controlq is polled: a
- * command waits for the one before it under table_lock.
+ * (model/switch/wire), to take the represented vport's frames from then on;
+ * a frame no rule takes still comes up its representor. The controlq is
+ * polled: a command waits for the one before it under table_lock.
  *
  * Conntrack goes as a BlueField's: a rule in chain 0 whose action is ct
  * and a goto, and rules in that chain matching ct_state, go in the flow
  * table, and the ct rule binds the eSwitch to the zone's flowtable, whose
  * connections, once established, go in the exact table, each direction an
- * entry, in this memory and cached by the eSwitch (exact.c). A frame without its connection takes the slow path
- * whole, and tc runs it from chain 0 in software. A zone's flowtable is
- * bound and unbound under ct_lock, never under table_lock, which its
- * callbacks take under the flowtable's own lock. The table's lowest numbered rule wins, so a
- * rule goes between those of tc priorities before and after its own, and
- * none moves: each keeps its counters.
+ * entry, in this memory if it is there (exact.c). A frame without its
+ * connection takes the slow path whole, and tc runs it from chain 0 in
+ * software. A zone's flowtable is bound and unbound under ct_lock, never
+ * under table_lock, which its callbacks take under the flowtable's own lock.
+ * The table's lowest numbered rule wins, so a rule goes between those of tc
+ * priorities before and after its own, and none moves: each keeps its
+ * counters.
  */
 
 #ifndef DPU_H
@@ -79,7 +80,7 @@
 
 #define REG(field) offsetof(dpu0_ecpf_regs_t, field)
 
-/* A frame's key, as the eSwitch parses it (dpu0_pkg): the first KEY_LEN of
+/* A frame's key, as the eSwitch parses it: the first KEY_LEN of
  * its bytes, the rest zero. The eSwitch says how many it has, key_len.
  */
 #define KEY_LEN 32
@@ -105,7 +106,7 @@
 #define KEY_SRC_PORT 28
 #define KEY_DST_PORT 30
 
-/* A command on the controlq, and the result of one that has one (dpu0_ctrl). */
+/* A command on the controlq, and the result of one that has one. */
 #define DPU_CLASS_TABLE 0
 #define DPU_CLASS_EXACT 1
 #define DPU_CLASS_PARSER 2
@@ -217,7 +218,7 @@ struct dpu_counters {
 	__le64 bytes;
 } __packed;
 
-/* An entry of the exact table in memory, as the eSwitch reads it (dpu0_flows):
+/* An entry of the exact table in memory, as the eSwitch reads it:
  * that it is one, its edit and its command's head, then its match's value, and
  * its counts, which the eSwitch writes.
  */
