@@ -4,8 +4,10 @@
 //!
 //! `FEATURES_OK` sticks only if the driver took nothing not offered, and took
 //! `REQUIRED`. A vector the function does not have reads back as `NO_VECTOR`.
-//! Writing 0 to `device_status` resets the function once nothing it has under
-//! way is left; until then the status reads as before.
+//! A bit of `device_status` stays set, and the driver's features stay as they
+//! are from `FEATURES_OK` on, until a reset. Writing 0 to `device_status`
+//! resets the function once nothing it has under way is left; until then the
+//! status reads as before.
 
 use super::queue;
 use crate::params;
@@ -181,7 +183,9 @@ impl Registers {
         match offset {
             regs::COMMON_DEVICE_FEATURE_SELECT => self.device_select = new,
             regs::COMMON_DRIVER_FEATURE_SELECT => self.driver_select = new,
-            regs::COMMON_DRIVER_FEATURE if self.driver_select < 2 => {
+            regs::COMMON_DRIVER_FEATURE
+                if self.driver_select < 2 && self.status & FEATURES_OK == 0 =>
+            {
                 set_half(&mut self.driver_features, self.driver_select == 1, op);
             }
             regs::COMMON_CONFIG_MSIX_VECTOR => self.config_vector = vector(new & 0xffff),
@@ -217,7 +221,7 @@ impl Registers {
         let took = self.driver_features;
         let agreed = took & !self.features == 0 && took & REQUIRED == REQUIRED;
         let refused = if agreed { 0 } else { FEATURES_OK };
-        self.status = status & !NEEDS_RESET & !refused | self.status & NEEDS_RESET;
+        self.status |= status & !NEEDS_RESET & !refused;
     }
 
     /// Makes `access` to the capabilities, and returns what it reads. An
